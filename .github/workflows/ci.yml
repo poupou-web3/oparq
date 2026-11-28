@@ -35,6 +35,8 @@ jobs:
         if: matrix.extra == 'tables'
         run: uv sync --locked --extra delta --extra iceberg --group tables-test
       - name: Run tests
+        env:
+          AWS_EC2_METADATA_DISABLED: "true"
         run: uv run --no-sync python -m unittest discover -s tests -v
 
   oldest-pyarrow:

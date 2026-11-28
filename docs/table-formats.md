@@ -121,8 +121,13 @@ print(result.bytes_before, result.bytes_after, result.snapshot_id)
 A rerun skips partitions oparq already wrote with the same keys (`force=True`
 rewrites them). Concurrent appends are preserved; concurrent deletes or
 compactions of the same files abort that partition and clean up its newly
-written files. Tables with active position or equality delete files are
-refused—compact those with Spark's `rewrite_data_files` first.
+written files. By default (`on_delete_files="skip"`), partitions with active
+position or equality delete files are skipped (`skip_reason="delete_files"`)
+while clean partitions are rewritten. Pass `on_delete_files="apply"` to rewrite
+partitions with position delete files through PyIceberg's delete-applying scan
+(partitions with equality delete files are still skipped with
+`skip_reason="equality_delete_files"`), or `on_delete_files="error"` to refuse
+targeted partitions with active delete files.
 `tables.apply_iceberg_sort_order(table, plan)` updates the sort order metadata
 only.
 

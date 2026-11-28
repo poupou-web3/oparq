@@ -39,7 +39,8 @@ import pyarrow.fs as fs
 from .execution import parse_size
 from .models import RewritePlan, SortPlan
 from .storage import (
-    ParquetInventory, TableFormatError, find_table, resolve_location,
+    ParquetInventory, TableFormatError, filesystem_from_storage_options,
+    find_table, resolve_location,
 )
 
 
@@ -498,7 +499,11 @@ def open_table(
         return from_iceberg(source, filesystem=filesystem), None
     if not isinstance(source, (str, Path)):
         raise TypeError(f"unsupported source: {type(source).__name__}")
-    location = resolve_location(source, filesystem)
+    inferred_fs = (
+        filesystem_from_storage_options(str(source), storage_options)
+        if filesystem is None else None
+    )
+    location = resolve_location(source, filesystem or inferred_fs)
     info = location.filesystem.get_file_info(location.path)
     if info.type == fs.FileType.NotFound:
         raise FileNotFoundError(f"source not found: {source}")
@@ -517,7 +522,7 @@ def open_table(
         table = deltalake.DeltaTable(uri, storage_options=dict(storage_options or {}) or None)
         return from_delta(table, filesystem=filesystem), prefix
     if table_format == "hudi":
-        return from_hudi(uri, filesystem=filesystem), prefix
+        return from_hudi(uri, filesystem=filesystem or inferred_fs), prefix
     pyiceberg_table = _require("pyiceberg.table", "iceberg")
     metadata = f"{uri}/metadata/{_iceberg_metadata_file(location.filesystem, root)}"
     table = pyiceberg_table.StaticTable.from_metadata(metadata, properties=dict(storage_options or {}))
@@ -840,6 +845,7 @@ class IcebergPartitionRewrite:
     rows: int
     snapshot_id: int | None
     skipped: bool = False
+    skip_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1485,6 +1491,8 @@ def rewrite_delta(
 
 def _iceberg_replace_producer(
     transaction: Any, io: Any, snapshot_properties: dict[str, str],
+    *, expected_deletes: Mapping[str, frozenset[str]] | None = None,
+    partition_label: str = "(table)",
 ) -> Any:
     """Build a PyIceberg snapshot producer that commits an Operation.REPLACE snapshot."""
 
@@ -1495,7 +1503,22 @@ def _iceberg_replace_producer(
         def _validate_concurrency(self) -> None:
             # REPLACE only swaps the exact files we read; concurrent appends
             # are safe, and _validate_required_deletes still rejects any
-            # concurrent delete/compaction of our source files.
+            # concurrent delete/compaction of our source files. We also re-check
+            # that our source files did not gain new delete files on retry.
+            if expected_deletes and self._parent_snapshot_id is not None:
+                parent_tasks = self._transaction._table.scan(
+                    snapshot_id=self._parent_snapshot_id,
+                ).plan_files()
+                for task in parent_tasks:
+                    expected = expected_deletes.get(task.file.file_path)
+                    if expected is None:
+                        continue
+                    current = frozenset(d.file_path for d in task.delete_files)
+                    if current != expected:
+                        raise RuntimeError(
+                            f"partition {partition_label} gained delete files while it was "
+                            "rewritten; nothing was committed"
+                        )
             return None
 
         def _summary(self, properties: dict[str, str] = snapshot_mod.EMPTY_DICT) -> Any:
@@ -1533,6 +1556,7 @@ def rewrite_iceberg(
     max_attempts: int = 5,
     force: bool = False,
     update_sort_order: bool = False,
+    on_delete_files: str = "skip",
 ) -> IcebergRewriteResult:
     """Sort an Iceberg table's files by ``plan``, committing ``replace`` snapshots.
 
@@ -1547,9 +1571,19 @@ def rewrite_iceberg(
     rewrites them anyway). Set ``workers > 1`` to sort and write multiple
     partitions concurrently while serializing catalog commits.
 
-    Tables with active position or equality delete files are refused: compact
-    those with Spark ``rewrite_data_files`` (``iceberg_rewrite_sql``). Pass a
-    catalog-backed PyIceberg ``Table`` (not a read-only ``StaticTable``).
+    ``on_delete_files`` controls partitions with active Iceberg delete files:
+
+    - ``"skip"`` (default): skip only partitions with active position or
+      equality delete files (``skip_reason="delete_files"``) and rewrite all
+      clean partitions.
+    - ``"apply"``: rewrite partitions with position delete files through
+      PyIceberg's delete-applying scan (partitions with equality delete files
+      are still skipped with ``skip_reason="equality_delete_files"`` because
+      PyIceberg's Arrow scan does not apply equality deletes).
+    - ``"error"``: raise ``ValueError`` if any targeted partition has active
+      delete files.
+
+    Pass a catalog-backed PyIceberg ``Table`` (not a read-only ``StaticTable``).
     """
 
     import uuid
@@ -1568,6 +1602,8 @@ def rewrite_iceberg(
         raise ValueError("workers must be positive")
     if sort_backend not in ("arrow", "duckdb"):
         raise ValueError("sort_backend must be 'arrow' or 'duckdb'")
+    if on_delete_files not in ("skip", "apply", "error"):
+        raise ValueError("on_delete_files must be 'skip', 'apply', or 'error'")
     owner = getattr(table, "catalog", None)
     if type(owner).__name__ == "NoopCatalog" or not hasattr(table, "transaction"):
         raise ValueError("rewrite_iceberg requires a catalog-backed PyIceberg Table "
@@ -1575,10 +1611,11 @@ def rewrite_iceberg(
 
     target_bytes = parse_size(target_file_size)
     tasks = list(table.scan().plan_files())
-    if any(task.delete_files for task in tasks):
+    if on_delete_files == "error" and partitions is None and any(task.delete_files for task in tasks):
         raise ValueError(
             "rewrite_iceberg does not rewrite tables with active delete files: "
-            "use Spark rewrite_data_files (iceberg_rewrite_sql) to compact deletes first."
+            "use on_delete_files='skip' or 'apply', or compact deletes with Spark "
+            "rewrite_data_files (iceberg_rewrite_sql)."
         )
     non_parquet = [task.file.file_format for task in tasks
                    if task.file.file_format != pyiceberg_manifest.FileFormat.PARQUET]
@@ -1615,7 +1652,7 @@ def rewrite_iceberg(
             for idx, spec_field in enumerate(spec.fields)
         )
         key = (data_file.spec_id, part_items)
-        groups.setdefault(key, []).append((data_file, place_uri(data_file.file_path)))
+        groups.setdefault(key, []).append((task, place_uri(data_file.file_path)))
         group_records[key] = data_file.partition
 
     ordered_keys = [
@@ -1625,6 +1662,14 @@ def rewrite_iceberg(
         )
         if _matches(dict(key[1]), partitions)
     ]
+    if on_delete_files == "error" and any(
+        task.delete_files for key in ordered_keys for task, _ in groups[key]
+    ):
+        raise ValueError(
+            "rewrite_iceberg does not rewrite partitions with active delete files: "
+            "use on_delete_files='skip' or 'apply', or compact deletes with Spark "
+            "rewrite_data_files (iceberg_rewrite_sql)."
+        )
 
     props = dict(table.properties or {})
     default_codec = props.get("write.parquet.compression-codec", plan.compression)
@@ -1641,35 +1686,62 @@ def rewrite_iceberg(
     )
     partitioning_mod = _require("pyiceberg.partitioning", "iceberg")
     commit_lock = threading.Lock()
-    committed_any = False
+
+    def _align_to_schema(logical: pa.Table) -> pa.Table:
+        columns = []
+        for arrow_field in pa_schema:
+            if arrow_field.name in logical.column_names:
+                col = logical.column(arrow_field.name)
+                if col.type != arrow_field.type:
+                    col = col.cast(arrow_field.type)
+            else:
+                col = pa.nulls(logical.num_rows, type=arrow_field.type)
+            columns.append(col)
+        return pa.Table.from_arrays(columns, schema=pa_schema)
 
     def _read_iceberg_batches(paths: Sequence[str]) -> Iterator[pa.RecordBatch]:
         for path in paths:
             raw_table = pq.read_table(path, filesystem=source.filesystem)
             logical = source.logical(raw_table)
-            # Align to the table's current Arrow schema (including PARQUET:field_id).
-            columns = []
-            for arrow_field in pa_schema:
-                if arrow_field.name in logical.column_names:
-                    col = logical.column(arrow_field.name)
-                    if col.type != arrow_field.type:
-                        col = col.cast(arrow_field.type)
-                else:
-                    col = pa.nulls(logical.num_rows, type=arrow_field.type)
-                columns.append(col)
-            aligned = pa.Table.from_arrays(columns, schema=pa_schema)
-            yield from aligned.to_batches()
+            yield from _align_to_schema(logical).to_batches()
+
+    def _read_iceberg_delete_applied_batches(part_tasks: Sequence[Any]) -> Iterator[pa.RecordBatch]:
+        pyiceberg_expressions = _require("pyiceberg.expressions", "iceberg")
+        arrow_scan = pyiceberg_pyarrow.ArrowScan(
+            table_metadata=table.metadata,
+            io=table.io,
+            projected_schema=iceberg_schema,
+            row_filter=pyiceberg_expressions.AlwaysTrue(),
+        )
+        for batch in arrow_scan.to_record_batches(part_tasks):
+            yield from _align_to_schema(pa.Table.from_batches([batch])).to_batches()
 
     def process_partition(group_key: tuple[int, tuple[tuple[str, Any], ...]]) -> IcebergPartitionRewrite:
-        nonlocal committed_any
         spec_id, part_items = group_key
         partition = dict(part_items)
         entries = groups[group_key]
-        old_files = [item[0] for item in entries]
+        part_tasks = [item[0] for item in entries]
+        old_files = [task.file for task in part_tasks]
         paths = [item[1] for item in entries]
         before = sum(item.file_size_in_bytes for item in old_files)
-        if not force and _already_sorted(source, paths, plan):
-            return IcebergPartitionRewrite(partition, 0, 0, before, before, 0, None, True)
+        part_deletes = [d for task in part_tasks for d in task.delete_files]
+        has_deletes = bool(part_deletes)
+        if has_deletes:
+            if on_delete_files == "skip":
+                return IcebergPartitionRewrite(
+                    partition, 0, 0, before, before, 0, None, True, "delete_files",
+                )
+            if any(
+                getattr(d, "content", None) != pyiceberg_manifest.DataFileContent.POSITION_DELETES
+                for d in part_deletes
+            ):
+                return IcebergPartitionRewrite(
+                    partition, 0, 0, before, before, 0, None, True, "equality_delete_files",
+                )
+        if not force and not has_deletes and _already_sorted(source, paths, plan):
+            return IcebergPartitionRewrite(
+                partition, 0, 0, before, before, 0, None, True, "already_sorted",
+            )
 
         spec = specs[spec_id]
         partition_record = group_records[group_key]
@@ -1692,6 +1764,10 @@ def rewrite_iceberg(
             )
             return uri, place_uri(uri)
 
+        batch_reader = (
+            (lambda: _read_iceberg_delete_applied_batches(part_tasks))
+            if has_deletes else (lambda: _read_iceberg_batches(paths))
+        )
         written, row_count = _write_sorted_partition(
             paths,
             read_filesystem=source.filesystem,
@@ -1712,8 +1788,15 @@ def rewrite_iceberg(
             max_temp_directory_size=max_temp_directory_size,
             duckdb_threads=duckdb_threads,
             compute_delta_stats=False,
-            read_batches=lambda: _read_iceberg_batches(paths),
+            read_batches=batch_reader,
         )
+        if has_deletes and row_count == 0:
+            for _, target, _, _ in written:
+                try:
+                    source.filesystem.delete_file(target)
+                except OSError:
+                    pass
+            written = []
         committing = False
         try:
             new_data_files = []
@@ -1724,32 +1807,41 @@ def rewrite_iceberg(
                     df.partition = partition_record
                 new_data_files.append(df)
             removed_paths = {item.file_path for item in old_files}
+            initial_deletes = {
+                task.file.file_path: frozenset(d.file_path for d in task.delete_files)
+                for task in part_tasks
+            }
             snapshot_props = {
                 "oparq.operation": "sorted rewrite",
                 "oparq.sort_keys": json.dumps(list(keys)),
             }
             with commit_lock:
-                if committed_any:
-                    table.refresh()
                 for attempt in range(max_attempts):
-                    if attempt:
-                        table.refresh()
+                    table.refresh()
                     current_tasks = list(table.scan().plan_files())
-                    if any(task.delete_files for task in current_tasks):
-                        raise RuntimeError(
-                            f"partition {partition or '(table)'} gained delete files while it was "
-                            "rewritten; nothing was committed"
-                        )
-                    live_paths = {task.file.file_path for task in current_tasks}
-                    if not removed_paths <= live_paths:
+                    current_by_path = {task.file.file_path: task for task in current_tasks}
+                    if not removed_paths <= set(current_by_path):
                         raise RuntimeError(
                             f"partition {partition or '(table)'} changed while it was rewritten "
                             "(a concurrent delete, update or compaction); nothing was committed"
                         )
+                    for fp in removed_paths:
+                        current_deletes = frozenset(
+                            d.file_path for d in current_by_path[fp].delete_files
+                        )
+                        if current_deletes != initial_deletes[fp]:
+                            raise RuntimeError(
+                                f"partition {partition or '(table)'} gained delete files while it was "
+                                "rewritten; nothing was committed"
+                            )
                     try:
                         committing = True
                         with table.transaction() as tx:
-                            updater = _iceberg_replace_producer(tx, table.io, snapshot_props)
+                            updater = _iceberg_replace_producer(
+                                tx, table.io, snapshot_props,
+                                expected_deletes=initial_deletes,
+                                partition_label=str(partition or "(table)"),
+                            )
                             for old_file in old_files:
                                 updater.delete_data_file(old_file)
                             for new_file in new_data_files:
@@ -1764,7 +1856,6 @@ def rewrite_iceberg(
                     raise RuntimeError(f"could not commit partition {partition or '(table)'} after "
                                        f"{max_attempts} attempts: the table kept changing")
                 table.refresh()
-                committed_any = True
                 snap = table.current_snapshot()
                 snapshot_id = snap.snapshot_id if snap is not None else None
         except BaseException:

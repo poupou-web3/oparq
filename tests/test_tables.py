@@ -621,11 +621,13 @@ class IcebergTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "catalog-backed"):
             tables.rewrite_iceberg(static, plan)
 
-        # Active delete files are refused.
+        # Active delete files are refused when on_delete_files="error", and invalid modes fail.
+        with self.assertRaisesRegex(ValueError, "on_delete_files"):
+            tables.rewrite_iceberg(self.table, plan, on_delete_files="invalid")
         fake_task = type("T", (), {"delete_files": {object()}, "file": None})()
         with patch.object(type(self.table.scan()), "plan_files", return_value=[fake_task]):
             with self.assertRaisesRegex(ValueError, "delete files"):
-                tables.rewrite_iceberg(self.table, plan)
+                tables.rewrite_iceberg(self.table, plan, on_delete_files="error")
 
         # Concurrent append is kept when rewriting one partition.
         before = self.table.scan().to_arrow().num_rows
@@ -647,6 +649,179 @@ class IcebergTests(unittest.TestCase):
             tables.rewrite_iceberg(self.table, plan, partitions=[{"region": "us"}])
         reloaded = self.catalog.load_table("db.events")
         self.assertEqual(reloaded.scan().to_arrow().num_rows, before + 12)
+
+    def _commit_position_deletes(self, table, data_file, positions: list[int]) -> None:
+        import uuid
+        from pyiceberg.manifest import (
+            DataFile, DataFileContent, FileFormat, ManifestContent,
+            ManifestEntry, ManifestEntryStatus, ManifestWriterV2, write_manifest_list,
+        )
+        from pyiceberg.table.snapshots import Operation, Snapshot, Summary
+        from pyiceberg.table.update import (
+            AddSnapshotUpdate, AssertRefSnapshotId, SetSnapshotRefUpdate,
+        )
+
+        class _DeleteManifestWriterV2(ManifestWriterV2):
+            def content(self) -> ManifestContent:
+                return ManifestContent.DELETES
+
+            @property
+            def _meta(self) -> dict[str, str]:
+                return {**super()._meta, "content": "deletes"}
+
+        warehouse = Path(self.directory.name)
+        del_schema = pa.schema([
+            pa.field("file_path", pa.string(), nullable=False, metadata={b"PARQUET:field_id": b"2147483546"}),
+            pa.field("pos", pa.int64(), nullable=False, metadata={b"PARQUET:field_id": b"2147483545"}),
+        ])
+        del_table = pa.table({
+            "file_path": pa.array([data_file.file_path] * len(positions), pa.string()),
+            "pos": pa.array(positions, pa.int64()),
+        }, schema=del_schema)
+        del_path = warehouse / "db" / "events" / "data" / f"pos-del-{uuid.uuid4().hex}.parquet"
+        del_path.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(del_table, del_path)
+        del_df = DataFile.from_args(
+            content=DataFileContent.POSITION_DELETES,
+            file_path=f"file://{del_path}",
+            file_format=FileFormat.PARQUET,
+            partition=data_file.partition,
+            record_count=len(positions),
+            file_size_in_bytes=del_path.stat().st_size,
+            spec_id=data_file.spec_id,
+        )
+        snap_id = table.metadata.new_snapshot_id()
+        seq = table.metadata.next_sequence_number()
+        parent = table.current_snapshot()
+        m_uri = f"file://{warehouse}/db/events/metadata/del-m-{uuid.uuid4().hex}.avro"
+        with _DeleteManifestWriterV2(
+            spec=table.spec(),
+            schema=table.schema(),
+            output_file=table.io.new_output(m_uri),
+            snapshot_id=snap_id,
+            avro_compression="deflate",
+        ) as writer:
+            writer.add_entry(ManifestEntry.from_args(
+                status=ManifestEntryStatus.ADDED,
+                snapshot_id=snap_id,
+                sequence_number=seq,
+                file_sequence_number=seq,
+                data_file=del_df,
+            ))
+        del_manifest = writer.to_manifest_file()
+        ml_uri = f"file://{warehouse}/db/events/metadata/snap-{snap_id}.avro"
+        with write_manifest_list(
+            format_version=table.metadata.format_version,
+            output_file=table.io.new_output(ml_uri),
+            snapshot_id=snap_id,
+            parent_snapshot_id=parent.snapshot_id,
+            sequence_number=seq,
+            avro_compression="deflate",
+        ) as ml_writer:
+            ml_writer.add_manifests(parent.manifests(table.io) + [del_manifest])
+        new_snap = Snapshot(
+            snapshot_id=snap_id,
+            parent_snapshot_id=parent.snapshot_id,
+            sequence_number=seq,
+            manifest_list=ml_uri,
+            summary=Summary(Operation.DELETE),
+            schema_id=table.metadata.current_schema_id,
+        )
+        self.catalog.commit_table(
+            table,
+            [AssertRefSnapshotId(ref="main", snapshot_id=parent.snapshot_id)],
+            [
+                AddSnapshotUpdate(snapshot=new_snap),
+                SetSnapshotRefUpdate(ref_name="main", snapshot_id=snap_id, type="branch"),
+            ],
+        )
+
+    def test_rewrite_iceberg_delete_files_skip_and_apply(self):
+        from pyiceberg.manifest import DataFileContent
+        from pyiceberg.table.snapshots import Operation
+
+        plan = oparq.fit_dataset(self.table, validation_files=0)
+        us_tasks = [t for t in self.table.scan().plan_files() if t.file.partition[0] == "us"]
+        self.assertTrue(us_tasks)
+        # Delete the first 10 rows of one data file in the 'us' partition.
+        self._commit_position_deletes(self.table, us_tasks[0].file, list(range(10)))
+        tbl = self.catalog.load_table("db.events")
+        before = tbl.scan().to_arrow()
+
+        # Default (on_delete_files="skip"): skips only 'us', rewrites 'ap/south' and 'eu west'.
+        skipped = tables.rewrite_iceberg(tbl, plan)
+        by_region = {item.partition["region"]: item for item in skipped.partitions}
+        self.assertTrue(by_region["us"].skipped)
+        self.assertEqual(by_region["us"].skip_reason, "delete_files")
+        self.assertFalse(by_region["eu west"].skipped)
+        self.assertFalse(by_region["ap/south"].skipped)
+        reloaded = self.catalog.load_table("db.events")
+        self.assertEqual(reloaded.current_snapshot().summary.operation, Operation.REPLACE)
+        self.assertTrue(_sorted(before).equals(_sorted(reloaded.scan().to_arrow().cast(before.schema))))
+
+        # on_delete_files="error" refuses when targeting 'us', succeeds on clean 'eu west'.
+        with self.assertRaisesRegex(ValueError, "delete files"):
+            tables.rewrite_iceberg(reloaded, plan, partitions=[{"region": "us"}], on_delete_files="error")
+        clean_only = tables.rewrite_iceberg(
+            reloaded, plan, partitions=[{"region": "eu west"}], on_delete_files="error",
+        )
+        self.assertTrue(clean_only.partitions[0].skipped)
+        self.assertEqual(clean_only.partitions[0].skip_reason, "already_sorted")
+
+        # on_delete_files="apply": rewrites 'us' through PyIceberg's delete-applying scan.
+        applied = tables.rewrite_iceberg(reloaded, plan, on_delete_files="apply")
+        by_region_after = {item.partition["region"]: item for item in applied.partitions}
+        self.assertFalse(by_region_after["us"].skipped)
+        self.assertTrue(by_region_after["eu west"].skipped)
+        self.assertTrue(by_region_after["ap/south"].skipped)
+        reloaded2 = self.catalog.load_table("db.events")
+        self.assertEqual(reloaded2.current_snapshot().summary.operation, Operation.REPLACE)
+        after = reloaded2.scan().to_arrow().cast(before.schema)
+        self.assertTrue(_sorted(before).equals(_sorted(after)))
+        # 'us' now has no active delete files matching its new data file and is sorted.
+        us_tasks_after = [t for t in reloaded2.scan().plan_files() if t.file.partition[0] == "us"]
+        self.assertEqual(len(us_tasks_after), 1)
+        self.assertEqual(len(us_tasks_after[0].delete_files), 0)
+
+        # Equality delete files are skipped even under on_delete_files="apply".
+        real_tasks = list(reloaded2.scan().plan_files())
+        eq_del = type("EqDel", (), {
+            "content": DataFileContent.EQUALITY_DELETES,
+            "file_path": "file:///fake-eq-del.parquet",
+        })()
+        patched_tasks = [
+            type("Task", (), {
+                "file": t.file,
+                "delete_files": {eq_del} if t.file.partition[0] == "us" else set(),
+            })()
+            for t in real_tasks
+        ]
+        with patch.object(type(reloaded2.scan()), "plan_files", return_value=patched_tasks):
+            eq_res = tables.rewrite_iceberg(reloaded2, plan, on_delete_files="apply", force=True)
+        eq_by_region = {item.partition["region"]: item for item in eq_res.partitions}
+        self.assertTrue(eq_by_region["us"].skipped)
+        self.assertEqual(eq_by_region["us"].skip_reason, "equality_delete_files")
+
+    def test_rewrite_iceberg_concurrent_delete_aborts_partition(self):
+        from oparq import io as oparq_io
+
+        plan = oparq.fit_dataset(self.table, validation_files=0)
+        us_tasks = [t for t in self.table.scan().plan_files() if t.file.partition[0] == "us"]
+        original_write = oparq_io.write
+        done = []
+
+        def concurrent_delete(*args, **kwargs):
+            res = original_write(*args, **kwargs)
+            if not done:
+                done.append(True)
+                self._commit_position_deletes(
+                    self.catalog.load_table("db.events"), us_tasks[0].file, [0, 1],
+                )
+            return res
+
+        with patch.object(oparq_io, "write", concurrent_delete):
+            with self.assertRaisesRegex(RuntimeError, "gained delete files"):
+                tables.rewrite_iceberg(self.table, plan, partitions=[{"region": "us"}])
 
 
 class HudiTests(unittest.TestCase):
