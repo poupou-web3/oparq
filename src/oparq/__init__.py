@@ -17,6 +17,7 @@ from .models import (
 )
 from .planning import ALGORITHMS, plan_sort
 from .profile import profile_table
+from .storage import TableFormatError
 
 __all__ = [
     "ALGORITHMS",
@@ -27,6 +28,7 @@ __all__ = [
     "RewritePlan",
     "DatasetRewriteResult",
     "PartitionResult",
+    "TableFormatError",
     "WriteResult",
     "apply_plan",
     "benchmark",

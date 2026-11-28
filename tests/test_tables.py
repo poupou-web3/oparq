@@ -1,0 +1,521 @@
+"""Delta Lake and Iceberg tables: detection, guarded rewrites, fitting, maintenance."""
+
+from __future__ import annotations
+
+import datetime
+import importlib.util
+import io
+import json
+import random
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.fs as fs
+import pyarrow.parquet as pq
+
+import oparq
+from oparq import tables
+from oparq.cli import main
+from oparq.models import RewritePlan
+from oparq.storage import TableFormatError, find_table, inventory_parquet
+
+HAS_DELTA = importlib.util.find_spec("deltalake") is not None
+HAS_ICEBERG = (importlib.util.find_spec("pyiceberg") is not None
+               and importlib.util.find_spec("sqlalchemy") is not None)
+
+
+def _rows(seed: int, rows: int = 4000, regions=("eu west", "us", "ap/south")) -> pa.Table:
+    rng = random.Random(seed)
+    return pa.table({
+        "region": [rng.choice(regions) for _ in range(rows)],
+        "user_id": pa.array([rng.randrange(200) for _ in range(rows)], pa.int64()),
+        "status": [rng.choice(["ok", "ok", "ok", "fail", "retry"]) for _ in range(rows)],
+        "url": [f"https://example.com/p/{rng.randrange(40)}" for _ in range(rows)],
+        "amount": [rng.random() for _ in range(rows)],
+    })
+
+
+def _plan(keys=("status", "user_id"), table=None, value_order="natural",
+          null_placement="at_end") -> RewritePlan:
+    return RewritePlan(
+        algorithm="codec_fast", sort_keys=tuple(keys), prefix_keys=(),
+        column_types=tuple((name, "string") for name in keys),
+        value_order=value_order, null_placement=null_placement, table=table)
+
+
+def _sorted(table: pa.Table) -> pa.Table:
+    names = sorted(table.column_names)
+    return table.select(names).sort_by([(name, "ascending") for name in names])
+
+
+class DetectionTests(unittest.TestCase):
+    """Plain filesystem markers: no table library is needed."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def _parquet(self, relative: str) -> Path:
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(_rows(0, 50), path)
+        return path
+
+    def _delta(self, name="table") -> Path:
+        table = self.root / name
+        (table / "_delta_log").mkdir(parents=True)
+        (table / "_delta_log" / "00000000000000000000.json").write_text("{}\n")
+        self._parquet(f"{name}/region=us/part-0.parquet")
+        return table
+
+    def test_delta_root_partition_and_file_are_refused(self):
+        self.assertIs(oparq.TableFormatError, TableFormatError)
+        self.assertIs(tables.TableFormatError, TableFormatError)
+        table = self._delta()
+        for source in (table, table / "region=us", table / "region=us" / "part-0.parquet"):
+            with self.subTest(source=source.name):
+                with self.assertRaises(TableFormatError) as raised:
+                    inventory_parquet(source)
+                self.assertEqual(raised.exception.table_format, "delta")
+                self.assertEqual(raised.exception.root, str(table))
+                self.assertIn("ignore_table_metadata", str(raised.exception))
+
+    def test_table_below_a_listed_directory_is_refused(self):
+        table = self._delta("warehouse/events")
+        self._parquet("warehouse/plain/part-0.parquet")
+        with self.assertRaises(TableFormatError) as raised:
+            inventory_parquet(self.root / "warehouse")
+        self.assertEqual(raised.exception.root, str(table))
+
+    def test_iceberg_and_hudi_markers(self):
+        iceberg = self.root / "ice"
+        (iceberg / "metadata").mkdir(parents=True)
+        (iceberg / "metadata" / "00001-abc.metadata.json").write_text("{}")
+        self._parquet("ice/data/part-0.parquet")
+        hudi = self.root / "hudi"
+        (hudi / ".hoodie").mkdir(parents=True)
+        self._parquet("hudi/part-0.parquet")
+        local = fs.LocalFileSystem()
+        self.assertEqual(find_table(local, str(iceberg / "data")), ("iceberg", str(iceberg)))
+        self.assertEqual(find_table(local, str(hudi)), ("hudi", str(hudi)))
+        with self.assertRaises(TableFormatError):
+            inventory_parquet(iceberg)
+        with self.assertRaises(TableFormatError) as raised:
+            oparq.fit_dataset(hudi, compression_level=None)
+        self.assertEqual(raised.exception.table_format, "hudi")
+
+    def test_a_plain_metadata_directory_is_not_a_table(self):
+        self._parquet("data/metadata/part-0.parquet")
+        self._parquet("data/other/part-0.parquet")
+        self.assertEqual(len(inventory_parquet(self.root / "data").files), 2)
+        self.assertIsNone(find_table(fs.LocalFileSystem(), str(self.root / "data" / "metadata")))
+
+    def test_override_reads_table_files_as_plain_parquet(self):
+        table = self._delta()
+        inventory = inventory_parquet(table, ignore_table_metadata=True)
+        self.assertEqual(len(inventory.files), 1)
+        self.assertEqual(oparq.read_parquet(table, ignore_table_metadata=True).num_rows, 50)
+        with self.assertRaises(TableFormatError):
+            oparq.read_parquet(table)
+
+    def test_rewrites_refuse_sources_and_destinations_in_tables(self):
+        table = self._delta()
+        plain = self._parquet("plain/region=us/part-0.parquet").parent.parent
+        plan = oparq.fit(_rows(1, 500), compression="zstd", compression_level=1)
+        with self.assertRaises(TableFormatError):
+            oparq.rewrite_dataset(table, self.root / "out", plan=plan)
+        with self.assertRaises(TableFormatError):
+            oparq.rewrite_dataset(plain, table / "copy", plan=plan, compression_level=None)
+        with self.assertRaises(TableFormatError):
+            oparq.rewrite(plain / "region=us" / "part-0.parquet",
+                          table / "region=us" / "part-9.parquet", compression_level=None)
+        with self.assertRaises(TableFormatError):
+            oparq.rewrite(table, self.root / "out.parquet", compression_level=None)
+        result = oparq.rewrite_dataset(table, self.root / "out", plan=plan, compression_level=None,
+                                       ignore_table_metadata=True, checkpoint=False)
+        self.assertEqual(len(result.files), 1)
+
+    def test_cli_rewrite_reports_the_table_and_the_override(self):
+        table = self._delta()
+        plan_path = self.root / "plan.json"
+        oparq.fit(_rows(1, 500), compression="zstd", compression_level=1).save(plan_path)
+        with self.assertRaises(SystemExit) as raised, redirect_stdout(io.StringIO()):
+            with patch("sys.stderr", new_callable=io.StringIO) as error:
+                main(["rewrite", str(table), str(self.root / "out"), "--plan", str(plan_path)])
+        self.assertEqual(raised.exception.code, 1)
+        self.assertIn("Delta Lake table", error.getvalue())
+        output = io.StringIO()
+        with redirect_stdout(output):
+            main(["rewrite", str(table), str(self.root / "out"), "--plan", str(plan_path),
+                  "--ignore-table-metadata", "--compression-level", "default", "--no-checkpoint"])
+        self.assertIn("files: 1", output.getvalue())
+
+
+class CommandTests(unittest.TestCase):
+    """Plan translation needs no table library either."""
+
+    def test_iceberg_sql(self):
+        plan = _plan(("status", "user id"), table={"format": "iceberg", "identifier": "db.events",
+                                                   "catalog": "prod", "location": "s3://b/e"})
+        self.assertEqual(tables.iceberg_sort_order(plan),
+                         "status ASC NULLS LAST, `user id` ASC NULLS LAST")
+        self.assertEqual(
+            tables.iceberg_rewrite_sql(plan, target_file_size="512MiB", where="day = '2024-01-01'"),
+            "CALL prod.system.rewrite_data_files(\n"
+            "  table => 'db.events',\n"
+            "  strategy => 'sort',\n"
+            "  sort_order => 'status ASC NULLS LAST, `user id` ASC NULLS LAST',\n"
+            "  options => map('rewrite-all', 'true', 'partial-progress.enabled', 'true', "
+            "'target-file-size-bytes', '536870912'),\n"
+            "  where => 'day = \\'2024-01-01\\''\n)")
+        self.assertEqual(tables.iceberg_write_order_sql(plan, "cat.db.t"),
+                         "ALTER TABLE cat.db.t WRITE ORDERED BY status ASC NULLS LAST, "
+                         "`user id` ASC NULLS LAST")
+        first = _plan(("a",), null_placement="at_start")
+        self.assertEqual(tables.iceberg_sort_order(first), "a ASC NULLS FIRST")
+        with self.assertRaisesRegex(ValueError, "Spark catalog"):
+            tables.iceberg_rewrite_sql(_plan(table={"format": "iceberg", "identifier": "db.t"}))
+        with self.assertRaisesRegex(ValueError, "catalog.namespace.table"):
+            tables.iceberg_rewrite_sql(_plan(), "events")
+
+    def test_delta_sql_and_zorder_columns(self):
+        plan = _plan(("status", "user_id", "url"),
+                     table={"format": "delta", "location": "s3://bucket/events"})
+        self.assertEqual(tables.zorder_columns(plan), ["status"])
+        self.assertEqual(tables.zorder_columns(plan, None), ["status", "user_id", "url"])
+        self.assertEqual(tables.delta_optimize_sql(plan),
+                         "OPTIMIZE delta.`s3://bucket/events` ZORDER BY (status)")
+        self.assertEqual(tables.delta_optimize_sql(plan, "events", where="day = '1'", limit=2),
+                         "OPTIMIZE events WHERE day = '1' ZORDER BY (status, user_id)")
+        commands = tables.table_commands(plan, target_file_size="256MiB")
+        self.assertIn("oparq.tables.rewrite_delta('s3://bucket/events', plan, "
+                      "target_file_size=268435456)", commands.values())
+        with self.assertRaisesRegex(ValueError, "fitted on a delta"):
+            tables.iceberg_rewrite_sql(plan, "c.db.t")
+
+    def test_unexpressible_plans_are_refused(self):
+        with self.assertRaisesRegex(ValueError, "frequency"):
+            tables.iceberg_sort_order(_plan(value_order="frequency"))
+        with self.assertRaisesRegex(ValueError, "input order"):
+            tables.zorder_columns(_plan(keys=()))
+        with self.assertRaisesRegex(ValueError, "not fitted on"):
+            tables.table_commands(_plan())
+
+    def test_plan_round_trip_keeps_the_table(self):
+        info = {"format": "delta", "location": "s3://b/t", "snapshot": 7, "files": 3}
+        plan = oparq.fit(_rows(2, 800), compression="zstd", compression_level=1)
+        plan = RewritePlan.from_dict({**plan.as_dict(), "table": info})
+        with tempfile.TemporaryDirectory() as directory:
+            plan.save(Path(directory) / "plan.json")
+            self.assertEqual(RewritePlan.load(Path(directory) / "plan.json").table, info)
+
+    def test_delta_stats_bounds(self):
+        stats = json.loads(tables._delta_stats(pa.table({
+            "n": pa.array([3, None, -2], pa.int64()),
+            "s": ["b", "a", None],
+            "long": ["x" * 40, "y", "z"],
+            "f": [1.0, float("nan"), 2.0],
+            "d": [datetime.date(2024, 1, 2), datetime.date(2024, 1, 1), None],
+            "ts": pa.array([1_000_500, 2_000_001, None], pa.timestamp("us", "UTC")),
+        })))
+        self.assertEqual(stats["numRecords"], 3)
+        self.assertEqual(stats["minValues"], {"n": -2, "s": "a", "d": "2024-01-01",
+                                              "ts": "1970-01-01T00:00:01.000Z"})
+        self.assertEqual(stats["maxValues"], {"n": 3, "s": "b", "d": "2024-01-02",
+                                              "ts": "1970-01-01T00:00:02.001Z"})
+        self.assertEqual(stats["nullCount"], {"n": 1, "s": 1, "long": 0, "f": 0, "d": 1, "ts": 1})
+
+
+@unittest.skipUnless(HAS_DELTA, "deltalake is not installed")
+class DeltaTests(unittest.TestCase):
+    def setUp(self):
+        from deltalake import DeltaTable, write_deltalake
+
+        self.DeltaTable = DeltaTable
+        self.write_deltalake = write_deltalake
+        self.directory = tempfile.TemporaryDirectory()
+        self.uri = str(Path(self.directory.name, "events"))
+        for seed in range(4):
+            write_deltalake(self.uri, _rows(seed), partition_by=["region"], mode="append")
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def test_fit_reads_only_live_files(self):
+        # Overwritten files stay on disk until VACUUM; fitting must not see them.
+        stale = _rows(9).set_column(2, "status", pa.array(["stale"] * 4000))
+        self.write_deltalake(self.uri, stale, partition_by=["region"], mode="append")
+        self.write_deltalake(self.uri, _rows(10), partition_by=["region"], mode="overwrite")
+        live = self.DeltaTable(self.uri).file_uris()
+        self.assertGreater(len(list(Path(self.uri).rglob("*.parquet"))), len(live))
+        sample = oparq.sample_dataset(self.uri, sample_rows=100_000)
+        self.assertNotIn("stale", sample.column("status").to_pylist())
+        plan = oparq.fit_dataset(self.uri, sample_files=2, validation_files=1)
+        self.assertEqual(plan.table["format"], "delta")
+        self.assertEqual(plan.table["files"], len(live))
+        self.assertEqual(plan.table["partition_columns"], ["region"])
+        self.assertEqual(plan.table["snapshot"], self.DeltaTable(self.uri).version())
+        self.assertIn("compression_note", plan.table)
+        self.assertNotIn("region", dict(plan.column_types))
+        self.assertTrue(plan.sort_keys)
+
+    def test_partition_directory_object_and_delta_storage(self):
+        partition = next(Path(self.uri).glob("region=eu*"))
+        plan = oparq.fit_dataset(partition, compression_level=None, validation_files=0)
+        self.assertEqual((plan.table["files"], plan.table["table_files"]), (4, 12))
+        table = self.DeltaTable(self.uri)
+        source = tables.from_delta(table)
+        self.assertEqual(len(source.files), 12)
+        self.assertTrue(all(Path(path).exists() for path in source.files))
+        # Remote tables are read through delta-rs storage, rooted at the table.
+        with patch.object(tables, "_is_local", return_value=False):
+            remote = tables.from_delta(table)
+        self.assertEqual(remote.root, "")
+        self.assertTrue(remote.files[0].startswith("region="))
+        sample = oparq.sample_dataset(remote, sample_rows=2000, sample_files=3)
+        self.assertEqual(sample.num_rows, 2000)
+        # A single live file can be fitted; a removed file inside the table cannot.
+        live_file = source.files[0]
+        single = oparq.fit_dataset(live_file, compression_level=None, validation_files=0)
+        self.assertEqual((single.table["files"], single.table["table_files"]), (1, 12))
+        self.write_deltalake(self.uri, _rows(11), partition_by=["region"], mode="overwrite")
+        with self.assertRaises(FileNotFoundError):
+            oparq.fit_dataset(live_file, compression_level=None, validation_files=0)
+
+    def test_rewrite_delta_unpartitioned_remote_and_null_placement(self):
+        uri = str(Path(self.directory.name, "unpartitioned"))
+        for seed in range(2):
+            self.write_deltalake(uri, _rows(seed, 500), mode="append")
+        before = self.DeltaTable(uri).to_pyarrow_table()
+        plan_end = _plan(("status", "user_id"), null_placement="at_end")
+        with patch.object(tables, "_is_local", return_value=False):
+            result = tables.rewrite_delta(uri, plan_end, compression="zstd", compression_level=1)
+        self.assertEqual(len(result.partitions), 1)
+        self.assertEqual(result.partitions[0].partition, {})
+        self.assertFalse(result.partitions[0].skipped)
+        self.assertTrue(_sorted(before).equals(_sorted(self.DeltaTable(uri).to_pyarrow_table())))
+        rerun_same = tables.rewrite_delta(uri, plan_end, compression="zstd", compression_level=1)
+        self.assertTrue(rerun_same.partitions[0].skipped)
+        plan_start = _plan(("status", "user_id"), null_placement="at_start")
+        rerun_diff = tables.rewrite_delta(uri, plan_start, compression="zstd", compression_level=1)
+        self.assertFalse(rerun_diff.partitions[0].skipped)
+
+    def test_rewrite_delta_sorts_and_keeps_every_row(self):
+        table = self.DeltaTable(self.uri)
+        before = table.to_pyarrow_table()
+        version = table.version()
+        plan = _plan(("status", "user_id"))
+        result = tables.rewrite_delta(self.uri, plan, target_file_size="40KB",
+                                      compression="zstd", compression_level=3)
+        self.assertEqual(len(result.partitions), 3)
+        self.assertTrue(all(item.files_removed == 4 and item.files_added >= 1
+                            for item in result.partitions))
+        self.assertLess(result.bytes_after, result.bytes_before)
+        table = self.DeltaTable(self.uri)
+        self.assertTrue(_sorted(before).equals(_sorted(table.to_pyarrow_table())))
+        self.assertEqual(self.DeltaTable(self.uri, version=version).to_pyarrow_table().num_rows,
+                         before.num_rows)
+        self.assertEqual(table.history(1)[0]["oparq.operation"], "sorted rewrite")
+        for uri in table.file_uris():
+            data = pq.read_table(uri)
+            order = pc.sort_indices(data, sort_keys=[("status", "ascending"),
+                                                     ("user_id", "ascending")])
+            self.assertTrue(order.equals(pa.array(range(data.num_rows), pa.uint64())))
+        expected = pc.sum(pc.equal(before["user_id"], 7)).as_py()
+        self.assertEqual(table.to_pyarrow_table(filters=[("user_id", "=", 7)]).num_rows, expected)
+        rerun = tables.rewrite_delta(self.uri, plan)
+        self.assertTrue(all(item.skipped for item in rerun.partitions))
+        only = tables.rewrite_delta(self.uri, plan, partitions=[{"region": "ap/south"}], force=True)
+        self.assertEqual([item.partition for item in only.partitions], [{"region": "ap/south"}])
+
+    def test_rewrite_delta_partition_types_and_nulls(self):
+        uri = str(Path(self.directory.name, "typed"))
+        data = pa.table({"day": [datetime.date(2024, 1, 1), None, datetime.date(2024, 1, 2)] * 50,
+                         "n": pa.array([1, 2, None] * 50, pa.int64()),
+                         "flag": [True, False, None] * 50, "x": list(range(150))})
+        self.write_deltalake(uri, data, partition_by=["day", "n", "flag"])
+        self.write_deltalake(uri, data, partition_by=["day", "n", "flag"], mode="append")
+        result = tables.rewrite_delta(uri, _plan(("x",)), compression="zstd", compression_level=1)
+        self.assertEqual(len(result.partitions), 3)
+        self.assertTrue(_sorted(pa.concat_tables([data, data])).equals(
+            _sorted(self.DeltaTable(uri).to_pyarrow_table())))
+
+    def _with_concurrent(self, action):
+        from oparq import io as oparq_io
+
+        original = oparq_io.write
+        done = []
+
+        def write(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if not done:
+                done.append(True)
+                action()
+            return result
+
+        return patch.object(oparq_io, "write", write)
+
+    def test_concurrent_append_is_kept(self):
+        extra = _rows(20, 10, regions=("us",))
+        before = self.DeltaTable(self.uri).to_pyarrow_table().num_rows
+        with self._with_concurrent(lambda: self.write_deltalake(
+                self.uri, extra, partition_by=["region"], mode="append")):
+            tables.rewrite_delta(self.uri, _plan(), partitions=[{"region": "us"}],
+                                 compression="zstd", compression_level=1)
+        self.assertEqual(self.DeltaTable(self.uri).to_pyarrow_table().num_rows, before + 10)
+
+    def test_concurrent_compaction_aborts_without_duplicates(self):
+        before = self.DeltaTable(self.uri).to_pyarrow_table()
+        with self._with_concurrent(lambda: self.DeltaTable(self.uri).optimize.compact()):
+            with self.assertRaisesRegex(RuntimeError, "changed while it was rewritten"):
+                tables.rewrite_delta(self.uri, _plan(), partitions=[{"region": "us"}],
+                                     compression="zstd", compression_level=1)
+        after = self.DeltaTable(self.uri).to_pyarrow_table()
+        self.assertTrue(_sorted(before).equals(_sorted(after)))
+        self.assertEqual(list(Path(self.uri).rglob("*-oparq.parquet")), [])
+
+    def test_unknown_commit_failure_keeps_written_files(self):
+        from deltalake import DeltaTable
+
+        def fail(*args, **kwargs):
+            raise OSError("connection reset while committing")
+
+        before = self.DeltaTable(self.uri).to_pyarrow_table()
+        with patch.object(DeltaTable, "create_write_transaction", fail):
+            with self.assertRaisesRegex(OSError, "connection reset"):
+                tables.rewrite_delta(self.uri, _plan(), partitions=[{"region": "us"}],
+                                     compression="zstd", compression_level=1)
+        # The outcome of the commit is unknown, so its files are kept as orphans.
+        self.assertEqual(len(list(Path(self.uri).rglob("*-oparq.parquet"))), 1)
+        self.assertTrue(_sorted(before).equals(_sorted(self.DeltaTable(self.uri).to_pyarrow_table())))
+
+    def test_refuses_deletion_vectors(self):
+        table = self.DeltaTable(self.uri)
+        with patch.object(type(table), "protocol", return_value=type(
+                "P", (), {"min_reader_version": 3, "reader_features": ["deletionVectors"],
+                          "writer_features": ["deletionVectors"]})()):
+            with self.assertRaisesRegex(ValueError, "deletionVectors"):
+                tables.rewrite_delta(table, _plan())
+
+    def test_cli_fit_prints_table_maintenance(self):
+        output = io.StringIO()
+        destination = Path(self.directory.name, "plan.json")
+        with redirect_stdout(output):
+            main(["fit", self.uri, str(destination), "--sample-files", "2",
+                  "--table-target-file-size", "128MiB"])
+        text = output.getvalue()
+        self.assertIn("table: Delta Lake", text)
+        self.assertIn("12 live files", text)
+        self.assertIn("oparq.tables.rewrite_delta(", text)
+        self.assertIn("ZORDER BY (", text)
+        self.assertEqual(RewritePlan.load(destination).table["format"], "delta")
+
+
+@unittest.skipUnless(HAS_ICEBERG, "pyiceberg and sqlalchemy are not installed")
+class IcebergTests(unittest.TestCase):
+    def setUp(self):
+        from pyiceberg.catalog.sql import SqlCatalog
+        from pyiceberg.types import StringType
+
+        self.directory = tempfile.TemporaryDirectory()
+        warehouse = Path(self.directory.name)
+        self.catalog = SqlCatalog("local", uri=f"sqlite:///{warehouse}/catalog.db",
+                                  warehouse=warehouse.as_uri())
+        self.catalog.create_namespace("db")
+        table = self.catalog.create_table("db.events", schema=_rows(0).schema,
+                                          properties={"write.parquet.compression-level": "3"})
+        with table.update_spec() as update:
+            update.add_identity("region")
+        for seed in range(3):
+            table.append(_rows(seed))
+        with table.update_schema() as update:
+            update.rename_column("status", "state")
+            update.add_column("note", StringType())
+        evolved = _rows(5).rename_columns(["region", "user_id", "state", "url", "amount"])
+        table.append(evolved.append_column("note", pa.array(["n"] * evolved.num_rows)))
+        self.table = self.catalog.load_table("db.events")
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def test_fit_uses_current_names_and_table_properties(self):
+        plan = oparq.fit_dataset(self.table, sample_files=6, validation_files=2)
+        self.assertEqual(plan.table["format"], "iceberg")
+        self.assertEqual(plan.table["identifier"], "db.events")
+        self.assertEqual(plan.table["catalog"], "local")
+        self.assertEqual(plan.table["partition_columns"], ["region"])
+        self.assertEqual(plan.table["files"], len(self.table.inspect.files()))
+        self.assertIsNone(plan.table["compression_note"])
+        self.assertEqual((plan.compression, plan.compression_level), ("zstd", 3))
+        names = dict(plan.column_types)
+        self.assertIn("state", names)
+        self.assertIn("note", names)
+        self.assertNotIn("status", names)
+        self.assertNotIn("region", plan.sort_keys)
+
+    def test_directory_and_partition_paths(self):
+        location = self.table.location()
+        plan = oparq.fit_dataset(location, validation_files=0)
+        self.assertIsNone(plan.table["identifier"])
+        self.assertEqual(plan.table["snapshot"], self.table.current_snapshot().snapshot_id)
+        source, prefix = tables.open_table(location)
+        partition = sorted({tables.TableSource.relative_path(source, path).split("/")[1]
+                            for path in source.files})[0]
+        directory = Path(source.root) / "data" / partition
+        subset = oparq.fit_dataset(directory, validation_files=0)
+        self.assertLess(subset.table["files"], plan.table["files"])
+        self.assertEqual(subset.table["table_files"], plan.table["files"])
+        with self.assertRaises(TableFormatError):
+            oparq.read_parquet(location)
+
+    def test_sort_order_and_commands(self):
+        plan = oparq.fit_dataset(self.table, validation_files=0)
+        tables.apply_iceberg_sort_order(self.table, plan)
+        order = self.catalog.load_table("db.events").sort_order()
+        schema = self.table.schema()
+        self.assertEqual([schema.find_column_name(field.source_id) for field in order.fields],
+                         list(plan.sort_keys))
+        commands = tables.table_commands(plan)
+        self.assertTrue(any(command.startswith("CALL local.system.rewrite_data_files(")
+                            for command in commands.values()))
+
+    def test_cli_with_catalog(self):
+        warehouse = Path(self.directory.name)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            main(["fit", "db.events", str(warehouse / "plan.json"), "--iceberg-catalog", "local",
+                  "--catalog-property", f"uri=sqlite:///{warehouse}/catalog.db",
+                  "--catalog-property", f"warehouse={warehouse.as_uri()}",
+                  "--spark-table", "spark_cat.db.events"])
+        text = output.getvalue()
+        self.assertIn("table: Iceberg db.events", text)
+        self.assertIn("CALL spark_cat.system.rewrite_data_files(", text)
+        self.assertIn("ALTER TABLE spark_cat.db.events WRITE ORDERED BY", text)
+
+
+@unittest.skipUnless(HAS_DELTA and HAS_ICEBERG, "deltalake, pyiceberg and sqlalchemy are needed")
+class ExampleTests(unittest.TestCase):
+    def test_table_maintenance_example_runs(self):
+        path = Path(__file__).resolve().parents[1] / "examples" / "table_maintenance.py"
+        spec = importlib.util.spec_from_file_location("table_maintenance", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(output):
+            module.main(Path(directory), rows=8000)
+        text = output.getvalue()
+        self.assertIn("sorted rewrite:", text)
+        self.assertIn("PyIceberg sorted overwrite:", text)
+        self.assertIn("CALL spark_catalog.system.rewrite_data_files(", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -6,6 +6,10 @@ transfer: source bytes still enter the worker (prefetching holds a few
 compressed files in memory), rows are decoded and sorted, and encoded output
 is sent to the destination. DuckDB can also spill temporary sort data locally.
 
+Delta Lake and Iceberg tables are not rewritten this way: their metadata
+lists the live files, so oparq learns from those and the table's own
+maintenance applies the plan. See [Delta Lake and Iceberg tables](table-formats.md).
+
 For a bucket-wide migration, run the worker near the buckets rather than
 routing the dataset through a laptop. Installing an embedded engine does
 not relocate computation or make a sorting rewrite into a server-side

@@ -29,11 +29,18 @@ _DATASET_ONLY_OPTIONS = frozenset({
 })
 
 
-def read_parquet(source: str | Path, *, filesystem: fs.FileSystem | None = None) -> pa.Table:
-    """Read local/S3/GCS Parquet through Arrow without a local staging file."""
+def read_parquet(
+    source: str | Path, *, filesystem: fs.FileSystem | None = None,
+    ignore_table_metadata: bool = False,
+) -> pa.Table:
+    """Read local/S3/GCS Parquet through Arrow without a local staging file.
+
+    Files of a Delta Lake, Iceberg or Hudi table raise ``TableFormatError``
+    unless ``ignore_table_metadata``: read those with the table's own library.
+    """
 
     from .storage import read_parquet_source
-    return read_parquet_source(source, filesystem)
+    return read_parquet_source(source, filesystem, ignore_table_metadata=ignore_table_metadata)
 
 
 def _metadata(table: pa.Table, plan_payload: dict[str, Any]) -> pa.Table:
@@ -281,18 +288,24 @@ def rewrite(
 
     from .dataset import rewrite_file, rewrite_dataset
     from .storage import (
-        inspect_compression, inventory_parquet, read_footers, resolve_compression,
-        source_index_options,
+        check_destination, inspect_compression, inventory_parquet, read_footers,
+        resolve_compression, source_index_options,
     )
 
     source_filesystem = options.pop("source_filesystem", options.pop("filesystem", None))
     destination_filesystem = options.pop("destination_filesystem", None)
-    inventory = inventory_parquet(source, source_filesystem)
+    ignore_tables = options.pop("ignore_table_metadata", False)
+    inventory = inventory_parquet(source, source_filesystem, ignore_table_metadata=ignore_tables)
     tree = inventory.is_directory and not str(destination).lower().endswith(".parquet")
     dataset_only = sorted(_DATASET_ONLY_OPTIONS.intersection(options))
     if dataset_only and not tree:
         raise ValueError(f"{', '.join(dataset_only)} apply only to partition-preserving "
                          "tree rewrites (a source directory and a destination directory)")
+    if tree:
+        options["ignore_table_metadata"] = ignore_tables
+    elif not ignore_tables:
+        check_destination(_output_file(destination) if not inventory.is_directory else destination,
+                          destination_filesystem)
     if not inventory.is_directory:
         return rewrite_file(source, _output_file(destination), source_filesystem=source_filesystem,
                             destination_filesystem=destination_filesystem, **options)
@@ -334,6 +347,7 @@ def rewrite(
     index_options = {key: value for key, value in
                      source_index_options(footers, output_group_rows=group_rows).items()
                      if key not in options}
-    return write(read_parquet(source, filesystem=source_filesystem), destination,
+    return write(read_parquet(source, filesystem=source_filesystem,
+                              ignore_table_metadata=ignore_tables), destination,
                  filesystem=destination_filesystem, **settings.writer_options(),
                  **index_options, **options)

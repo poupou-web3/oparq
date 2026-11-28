@@ -732,7 +732,7 @@ def _arrow_sorted(part: _Partition, source_fs: fs.FileSystem, schema: pa.Schema,
     tables = []
     for path in part.files:
         buffer = buffers(path)
-        table = (read_parquet_source(path, source_fs) if buffer is None
+        table = (read_parquet_source(path, source_fs, ignore_table_metadata=True) if buffer is None
                  else pq.read_table(pa.BufferReader(buffer)))
         del buffer
         tables.append(table.replace_schema_metadata(schema.metadata))
