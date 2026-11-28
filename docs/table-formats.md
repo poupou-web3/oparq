@@ -119,12 +119,19 @@ print(result.bytes_before, result.bytes_after, result.snapshot_id)
 ```
 
 A rerun skips partitions oparq already wrote with the same keys (`force=True`
-rewrites them). Concurrent appends are preserved; concurrent deletes or
-compactions of the same files abort that partition and clean up its newly
-written files. Tables with active position or equality delete files are
-refused—compact those with Spark's `rewrite_data_files` first.
-`tables.apply_iceberg_sort_order(table, plan)` updates the sort order metadata
-only.
+rewrites them). By default, a rewritten partition is committed only when its
+candidate files are strictly smaller than the files they replace; otherwise
+the candidate files are removed and the partition is skipped with
+`reason="no_size_reduction"` (pass `allow_growth=True` to commit anyway). Pass
+`dry_run=True` to preview affected partitions without writing or committing,
+`progress=fn` to receive `(partition_result, completed, total)` as each
+partition finishes, and `shard="i/N"` (or `(i, N)`) to split partitions
+disjointly across workers or machines. Concurrent appends are preserved;
+concurrent deletes or compactions of the same files abort that partition and
+clean up its newly written files. Tables with active position or equality
+delete files are refused—compact those with Spark's `rewrite_data_files`
+first. `tables.apply_iceberg_sort_order(table, plan)` updates the sort order
+metadata only.
 
 ## Apply it to a Delta table
 
@@ -153,9 +160,16 @@ For each partition, one at a time:
    removes the files written for it. Partitions already committed stay done.
 
 A rerun skips partitions whose files oparq already wrote with the same keys
-(`force=True` rewrites them). `partitions=[{"day": "2026-11-01"}]` selects
-partitions by their logged values. Pass `sort_backend="duckdb"` (with optional
-`memory_limit`, `temp_directory` and `duckdb_threads`) to spill large
+(`force=True` rewrites them). By default, a rewritten partition is committed
+only when its candidate files are strictly smaller than the files they
+replace; otherwise the candidate files are deleted and the partition is
+skipped with `reason="no_size_reduction"` (pass `allow_growth=True` to commit
+anyway). Pass `dry_run=True` to preview affected partitions without writing or
+committing, `progress=fn` to receive `(partition_result, completed, total)` as
+each partition finishes, and `shard="i/N"` (or `(i, N)`) to split partitions
+disjointly across workers or machines. `partitions=[{"day": "2026-11-01"}]`
+selects partitions by their logged values. Pass `sort_backend="duckdb"` (with
+optional `memory_limit`, `temp_directory` and `duckdb_threads`) to spill large
 partitions to disk instead of sorting in memory, and `workers > 1` to sort and
 write multiple partitions in parallel while serializing log commits. Tables
 with `columnMapping` (`name` or `id` mode) are supported with physical names

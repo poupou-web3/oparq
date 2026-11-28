@@ -36,7 +36,7 @@ from urllib.parse import unquote, urlsplit
 import pyarrow as pa
 import pyarrow.fs as fs
 
-from .execution import parse_size
+from .execution import in_shard, parse_shard, parse_size
 from .models import RewritePlan, SortPlan
 from .storage import (
     ParquetInventory, TableFormatError, find_table, resolve_location,
@@ -807,12 +807,15 @@ class DeltaPartitionRewrite:
     rows: int
     version: int | None
     skipped: bool = False
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
 class DeltaRewriteResult:
     location: str
     partitions: tuple[DeltaPartitionRewrite, ...]
+    shard: tuple[int, int] | None = None
+    dry_run: bool = False
 
     @property
     def bytes_before(self) -> int:
@@ -840,12 +843,15 @@ class IcebergPartitionRewrite:
     rows: int
     snapshot_id: int | None
     skipped: bool = False
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
 class IcebergRewriteResult:
     location: str
     partitions: tuple[IcebergPartitionRewrite, ...]
+    shard: tuple[int, int] | None = None
+    dry_run: bool = False
 
     @property
     def bytes_before(self) -> int:
@@ -1274,6 +1280,53 @@ def _write_sorted_partition(
         raise
 
 
+def _delta_shard_key(values: frozenset[tuple[str, str | None]]) -> str:
+    return json.dumps(sorted((k, v) for k, v in values), separators=(",", ":"))
+
+
+def _iceberg_shard_key(group_key: tuple[int, tuple[tuple[str, Any], ...]]) -> str:
+    spec_id, part_items = group_key
+    normalized = [[k, None if v is None else str(v)] for k, v in part_items]
+    return json.dumps([spec_id, normalized], separators=(",", ":"))
+
+
+def _run_partitions(
+    keys: Sequence[Any],
+    process: Callable[[Any], Any],
+    *,
+    workers: int,
+    progress: Callable[[Any, int, int], None] | None,
+) -> list[Any]:
+    total = len(keys)
+    if total == 0:
+        return []
+    if workers == 1 or total == 1:
+        results: list[Any] = []
+        for index, key in enumerate(keys, start=1):
+            item = process(key)
+            results.append(item)
+            if progress is not None:
+                progress(item, index, total)
+        return results
+    results = [None] * total
+    completed = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(process, key): index for index, key in enumerate(keys)}
+        try:
+            for future in concurrent.futures.as_completed(futures):
+                index = futures[future]
+                item = future.result()
+                results[index] = item
+                completed += 1
+                if progress is not None:
+                    progress(item, completed, total)
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            raise
+    return results
+
+
 def rewrite_delta(
     table: Any, plan: RewritePlan, *,
     partitions: Sequence[Mapping[str, str | None]] | None = None,
@@ -1290,6 +1343,10 @@ def rewrite_delta(
     workers: int = 1,
     max_attempts: int = 5,
     force: bool = False,
+    allow_growth: bool = False,
+    dry_run: bool = False,
+    progress: Callable[[DeltaPartitionRewrite, int, int], None] | None = None,
+    shard: str | tuple[int, int] | None = None,
 ) -> DeltaRewriteResult:
     """Sort a Delta table's files by ``plan``, committed like ``OPTIMIZE``.
 
@@ -1303,6 +1360,16 @@ def rewrite_delta(
     wrote with these keys (``force`` rewrites them anyway). Set ``workers > 1``
     to sort and write multiple partitions concurrently while serializing log
     commits.
+
+    By default, a rewritten partition is committed only when its candidate
+    files are strictly smaller than the files they would replace; otherwise
+    the candidate files are removed and the partition is skipped with
+    ``reason="no_size_reduction"`` (pass ``allow_growth=True`` to commit
+    anyway). ``dry_run=True`` previews affected partitions without writing
+    files or committing. ``progress(result, completed, total)`` is called on
+    the caller thread as each partition finishes. ``shard="i/N"`` or ``(i, N)``
+    processes only partitions whose canonical key hashes to shard ``i`` of
+    ``N``, so independent workers or machines never overlap.
 
     The commit is optimistic: before committing, the table is reloaded and
     every file read must still be live; the commit then fails rather than
@@ -1336,6 +1403,7 @@ def rewrite_delta(
         raise ValueError("workers must be positive")
     if sort_backend not in ("arrow", "duckdb"):
         raise ValueError("sort_backend must be 'arrow' or 'duckdb'")
+    parsed_shard = parse_shard(shard)
     target_bytes = parse_size(target_file_size)
     if not isinstance(table, deltalake.DeltaTable):
         table = deltalake.DeltaTable(str(table), storage_options=dict(storage_options or {}) or None)
@@ -1371,7 +1439,7 @@ def rewrite_delta(
                                       else compression_level)}
     ordered_keys = [
         values for values in sorted(groups, key=lambda item: sorted((k, v or "") for k, v in item))
-        if _matches(dict(values), partitions)
+        if _matches(dict(values), partitions) and in_shard(_delta_shard_key(values), parsed_shard)
     ]
     commit_lock = threading.Lock()
     committed_any = False
@@ -1383,7 +1451,21 @@ def rewrite_delta(
         paths = [path for _, path, _ in files]
         before = sum(size for _, _, size in files)
         if not force and _already_sorted(source, paths, plan):
-            return DeltaPartitionRewrite(partition, 0, 0, before, before, 0, None, True)
+            return DeltaPartitionRewrite(
+                partition, 0, 0, before, before, 0, None,
+                skipped=True, reason="already_sorted",
+            )
+        if dry_run:
+            import pyarrow.parquet as pq
+
+            row_count = sum(
+                pq.read_metadata(path, filesystem=source.filesystem).num_rows
+                for path in paths
+            )
+            return DeltaPartitionRewrite(
+                partition, len(files), 0, before, before, row_count, None,
+                skipped=False, reason="dry_run",
+            )
         directory = posixpath.dirname(files[0][0])
 
         def make_target(_index: int) -> tuple[str, str]:
@@ -1413,6 +1495,17 @@ def rewrite_delta(
             duckdb_threads=duckdb_threads,
             compute_delta_stats=True,
         )
+        after = sum(size for _, _, size, _ in written)
+        if not allow_growth and after >= before:
+            for _, target, _, _ in written:
+                try:
+                    source.filesystem.delete_file(target)
+                except OSError:
+                    pass
+            return DeltaPartitionRewrite(
+                partition, 0, 0, before, before, row_count, None,
+                skipped=True, reason="no_size_reduction",
+            )
         committing = False
         try:
             now = int(time.time() * 1000)
@@ -1470,15 +1563,11 @@ def rewrite_delta(
                         pass
             raise
         return DeltaPartitionRewrite(
-            partition, len(files), len(written), before, sum(size for _, _, size, _ in written),
+            partition, len(files), len(written), before, after,
             row_count, version)
 
-    if workers == 1 or len(ordered_keys) <= 1:
-        results = [process_partition(values) for values in ordered_keys]
-    else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            results = list(pool.map(process_partition, ordered_keys))
-    return DeltaRewriteResult(source.location, tuple(results))
+    results = _run_partitions(ordered_keys, process_partition, workers=workers, progress=progress)
+    return DeltaRewriteResult(source.location, tuple(results), shard=parsed_shard, dry_run=dry_run)
 
 
 # --- Native sorted rewrite of an Iceberg table (atomic REPLACE snapshot) ---------
@@ -1532,6 +1621,10 @@ def rewrite_iceberg(
     workers: int = 1,
     max_attempts: int = 5,
     force: bool = False,
+    allow_growth: bool = False,
+    dry_run: bool = False,
+    progress: Callable[[IcebergPartitionRewrite, int, int], None] | None = None,
+    shard: str | tuple[int, int] | None = None,
     update_sort_order: bool = False,
 ) -> IcebergRewriteResult:
     """Sort an Iceberg table's files by ``plan``, committing ``replace`` snapshots.
@@ -1546,6 +1639,17 @@ def rewrite_iceberg(
     partitions whose files oparq already wrote with these keys (``force``
     rewrites them anyway). Set ``workers > 1`` to sort and write multiple
     partitions concurrently while serializing catalog commits.
+
+    By default, a rewritten partition is committed only when its candidate
+    files are strictly smaller than the files they would replace; otherwise
+    the candidate files are removed and the partition is skipped with
+    ``reason="no_size_reduction"`` (pass ``allow_growth=True`` to commit
+    anyway). ``dry_run=True`` previews affected partitions without writing
+    files or committing (and skips ``update_sort_order``).
+    ``progress(result, completed, total)`` is called on the caller thread as
+    each partition finishes. ``shard="i/N"`` or ``(i, N)`` processes only
+    partitions whose canonical key hashes to shard ``i`` of ``N``, so
+    independent workers or machines never overlap.
 
     Tables with active position or equality delete files are refused: compact
     those with Spark ``rewrite_data_files`` (``iceberg_rewrite_sql``). Pass a
@@ -1568,6 +1672,7 @@ def rewrite_iceberg(
         raise ValueError("workers must be positive")
     if sort_backend not in ("arrow", "duckdb"):
         raise ValueError("sort_backend must be 'arrow' or 'duckdb'")
+    parsed_shard = parse_shard(shard)
     owner = getattr(table, "catalog", None)
     if type(owner).__name__ == "NoopCatalog" or not hasattr(table, "transaction"):
         raise ValueError("rewrite_iceberg requires a catalog-backed PyIceberg Table "
@@ -1623,7 +1728,7 @@ def rewrite_iceberg(
             groups,
             key=lambda item: (item[0], [(k, "" if v is None else str(v)) for k, v in item[1]]),
         )
-        if _matches(dict(key[1]), partitions)
+        if _matches(dict(key[1]), partitions) and in_shard(_iceberg_shard_key(key), parsed_shard)
     ]
 
     props = dict(table.properties or {})
@@ -1669,7 +1774,16 @@ def rewrite_iceberg(
         paths = [item[1] for item in entries]
         before = sum(item.file_size_in_bytes for item in old_files)
         if not force and _already_sorted(source, paths, plan):
-            return IcebergPartitionRewrite(partition, 0, 0, before, before, 0, None, True)
+            return IcebergPartitionRewrite(
+                partition, 0, 0, before, before, 0, None,
+                skipped=True, reason="already_sorted",
+            )
+        if dry_run:
+            row_count = sum(item.record_count for item in old_files)
+            return IcebergPartitionRewrite(
+                partition, len(old_files), 0, before, before, row_count, None,
+                skipped=False, reason="dry_run",
+            )
 
         spec = specs[spec_id]
         partition_record = group_records[group_key]
@@ -1714,6 +1828,17 @@ def rewrite_iceberg(
             compute_delta_stats=False,
             read_batches=lambda: _read_iceberg_batches(paths),
         )
+        after = sum(size for _, _, size, _ in written)
+        if not allow_growth and after >= before:
+            for _, target, _, _ in written:
+                try:
+                    source.filesystem.delete_file(target)
+                except OSError:
+                    pass
+            return IcebergPartitionRewrite(
+                partition, 0, 0, before, before, row_count, None,
+                skipped=True, reason="no_size_reduction",
+            )
         committing = False
         try:
             new_data_files = []
@@ -1776,18 +1901,14 @@ def rewrite_iceberg(
                         pass
             raise
         return IcebergPartitionRewrite(
-            partition, len(old_files), len(written), before, sum(size for _, _, size, _ in written),
+            partition, len(old_files), len(written), before, after,
             row_count, snapshot_id,
         )
 
-    if workers == 1 or len(ordered_keys) <= 1:
-        results = [process_partition(key) for key in ordered_keys]
-    else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            results = list(pool.map(process_partition, ordered_keys))
-    if update_sort_order:
+    results = _run_partitions(ordered_keys, process_partition, workers=workers, progress=progress)
+    if update_sort_order and not dry_run:
         apply_iceberg_sort_order(table, plan)
-    return IcebergRewriteResult(source.location, tuple(results))
+    return IcebergRewriteResult(source.location, tuple(results), shard=parsed_shard, dry_run=dry_run)
 
 
 __all__ = [
