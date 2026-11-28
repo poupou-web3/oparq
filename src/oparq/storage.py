@@ -179,7 +179,7 @@ class TableFormatError(ValueError):
         where = f"{source} is part of" if source is not None else "found"
         hint = ("To learn a plan, fit the table itself (fit reads only its current files), "
                 "then apply the plan with the table's own maintenance; see "
-                "docs/table-formats.md." if table_format in ("delta", "iceberg") else
+                "docs/table-formats.md." if table_format in ("delta", "iceberg", "hudi") else
                 f"Read or rewrite it with {name}'s own tools.")
         super().__init__(
             f"{where} {article} {name} table at {root or '/'}. The table's metadata, not the "
@@ -237,6 +237,8 @@ def find_table(
     if listing is not None:
         for item in listing:
             parts = posixpath.relpath(item.path, directory or ".").split("/")
+            if item.type == fs.FileType.Directory and parts[-1] in _LOG_DIRECTORIES:
+                return _LOG_DIRECTORIES[parts[-1]], posixpath.join(directory, *parts[:-1])
             for index, part in enumerate(parts[:-1]):
                 if part in _LOG_DIRECTORIES:
                     return _LOG_DIRECTORIES[part], posixpath.join(directory, *parts[:index])

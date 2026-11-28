@@ -1,28 +1,33 @@
-"""Delta Lake and Apache Iceberg tables: learn on live files, apply with the table.
+"""Delta Lake, Apache Iceberg and Apache Hudi tables: learn on live files, apply with the table.
 
 A table lists its current data files in its own metadata, so its directory
-can also hold files the table has removed (until ``VACUUM`` or orphan-file
-cleanup). ``fit_dataset`` therefore resolves a table through its library,
-``deltalake`` (delta-rs) or ``pyiceberg``, and samples only live files:
+can also hold files the table has already removed (until ``VACUUM``,
+orphan-file cleanup or Hudi's cleaner). ``fit_dataset`` therefore resolves a
+table through its metadata or library (``deltalake``, ``pyiceberg``, or
+Hudi's ``.hoodie`` timeline) and samples only live files:
 
-    plan = oparq.fit_dataset("s3://bucket/events")            # Delta or Iceberg root
+    plan = oparq.fit_dataset("s3://bucket/events")            # Delta, Iceberg or Hudi root
     plan = oparq.fit_dataset(DeltaTable("s3://bucket/events"))
     plan = oparq.fit_dataset(load_catalog("prod").load_table("db.events"))
 
 A plan is applied through the table's own transactions, which commit the
-swap of files atomically: Iceberg's ``rewrite_data_files`` sort procedure and
-write order (Spark SQL built here), PyIceberg's sort order, Delta's
-``OPTIMIZE ... ZORDER BY``, and ``rewrite_delta``, which writes sorted files
-beside a Delta table's own and commits them through delta-rs. oparq never
-edits a table's metadata itself.
+swap of files atomically: Iceberg's ``rewrite_data_files`` procedure (Spark
+SQL) or ``rewrite_iceberg`` (native ``replace`` snapshots via PyIceberg),
+Delta's ``OPTIMIZE ... ZORDER BY`` or ``rewrite_delta`` (committed through
+delta-rs), and Hudi's ``run_clustering`` procedure. oparq never edits a
+table's metadata itself.
 """
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
+import os
 import posixpath
 import re
-from collections.abc import Mapping, Sequence
+import tempfile
+import threading
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -32,7 +37,7 @@ import pyarrow as pa
 import pyarrow.fs as fs
 
 from .execution import parse_size
-from .models import RewritePlan
+from .models import RewritePlan, SortPlan
 from .storage import (
     ParquetInventory, TableFormatError, find_table, resolve_location,
 )
@@ -40,6 +45,7 @@ from .storage import (
 
 _FIELD_ID = b"PARQUET:field_id"
 _ICEBERG_VERSION = re.compile(r"^v?(\d+)[.-]")
+_HUDI_INSTANT = re.compile(r"^(\d+)(?:_(\d+))?\.(commit|deltacommit|replacecommit|clean|rollback)$")
 
 
 @dataclass(frozen=True)
@@ -103,6 +109,8 @@ class TableSource:
             elif self.physical_names:
                 name = self.physical_names.get(column.name)
             if name is None:
+                continue
+            if self.format == "hudi" and name.startswith("_hoodie_"):
                 continue
             fields.append(pa.field(name, column.type, column.nullable))
             arrays.append(table.column(index))
@@ -313,6 +321,143 @@ def _iceberg_metadata_file(filesystem: fs.FileSystem, root: str) -> str:
     return max(candidates)[1]
 
 
+def _hudi_properties(filesystem: fs.FileSystem, hoodie_dir: str) -> dict[str, str]:
+    path = posixpath.join(hoodie_dir, "hoodie.properties")
+    if filesystem.get_file_info(path).type != fs.FileType.File:
+        return {}
+    properties: dict[str, str] = {}
+    with filesystem.open_input_stream(path) as stream:
+        for raw_line in stream.read().decode("utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith(("#", "!")):
+                continue
+            for separator in ("=", ":"):
+                if separator in line:
+                    key, value = line.split(separator, 1)
+                    properties[key.strip()] = value.strip()
+                    break
+    return properties
+
+
+def _hudi_timeline_files(filesystem: fs.FileSystem, hoodie_dir: str) -> list[tuple[str, str, str, str]]:
+    """Completed timeline instants as (order_key, requested_ts, action, path)."""
+
+    directories = [hoodie_dir]
+    v1_timeline = posixpath.join(hoodie_dir, "timeline")
+    if filesystem.get_file_info(v1_timeline).type == fs.FileType.Directory:
+        directories.append(v1_timeline)
+    instants: list[tuple[str, str, str, str]] = []
+    for directory in directories:
+        for item in filesystem.get_file_info(fs.FileSelector(directory)):
+            if item.type != fs.FileType.File:
+                continue
+            name = posixpath.basename(item.path)
+            match = _HUDI_INSTANT.match(name)
+            if not match:
+                continue
+            requested, completed, action = match.group(1), match.group(2), match.group(3)
+            instants.append((completed or requested, requested, action, item.path))
+    instants.sort(key=lambda item: (item[0], item[1]))
+    return instants
+
+
+def from_hudi(source: str | Path, *, filesystem: fs.FileSystem | None = None) -> TableSource:
+    """Live base Parquet files of an Apache Hudi table from its ``.hoodie`` timeline.
+
+    Supports Copy-on-Write tables and base Parquet files of Merge-on-Read
+    tables (uncompacted ``.log.*`` delta files are noted in ``properties``).
+    """
+
+    import pyarrow.parquet as pq
+
+    location = resolve_location(source, filesystem)
+    root = location.path.rstrip("/")
+    hoodie_dir = posixpath.join(root, ".hoodie")
+    if location.filesystem.get_file_info(hoodie_dir).type != fs.FileType.Directory:
+        raise FileNotFoundError(f"no .hoodie metadata directory under {source}")
+    properties = _hudi_properties(location.filesystem, hoodie_dir)
+    instants = _hudi_timeline_files(location.filesystem, hoodie_dir)
+    if not instants:
+        raise FileNotFoundError(f"Hudi table {source} has no completed timeline instants")
+
+    rolled_back: set[str] = set()
+    parsed: list[tuple[str, str, str, dict[str, Any]]] = []
+    for order_key, requested, action, path in instants:
+        with location.filesystem.open_input_stream(path) as stream:
+            raw = stream.read()
+        if not raw.strip():
+            continue
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if action == "rollback":
+            for commit in payload.get("commitsRollback") or ():
+                rolled_back.add(str(commit))
+            for entry in payload.get("instantsRollback") or ():
+                if isinstance(entry, dict) and entry.get("commitTime"):
+                    rolled_back.add(str(entry["commitTime"]))
+        parsed.append((order_key, requested, action, payload))
+
+    active: dict[tuple[str, str], tuple[str, int]] = {}
+    latest_snapshot: int | None = None
+    for _, requested, action, payload in parsed:
+        if requested in rolled_back or action not in ("commit", "deltacommit", "replacecommit"):
+            continue
+        latest_snapshot = int(requested)
+        replaced = payload.get("partitionToReplaceFileIds") or {}
+        if isinstance(replaced, Mapping):
+            for partition_path, file_ids in replaced.items():
+                for file_id in file_ids or ():
+                    active.pop((str(partition_path), str(file_id)), None)
+        write_stats = payload.get("partitionToWriteStats") or {}
+        if isinstance(write_stats, Mapping):
+            for partition_path, entries in write_stats.items():
+                for entry in entries or ():
+                    if not isinstance(entry, Mapping):
+                        continue
+                    rel_path = entry.get("path")
+                    if not rel_path or not str(rel_path).lower().endswith(".parquet"):
+                        continue
+                    file_id = str(entry.get("fileId") or posixpath.basename(str(rel_path)))
+                    size = int(entry.get("fileSizeInBytes") or entry.get("totalWriteBytes") or 0)
+                    active[(str(partition_path), file_id)] = (str(rel_path).lstrip("/"), size)
+
+    if not active:
+        raise FileNotFoundError(f"Hudi table {source} has no live Parquet base files")
+
+    paths: list[str] = []
+    sizes: dict[str, int] = {}
+    for rel_path, recorded_size in active.values():
+        full_path = posixpath.join(root, rel_path) if root else rel_path
+        info = location.filesystem.get_file_info(full_path)
+        if info.type != fs.FileType.File:
+            continue
+        paths.append(full_path)
+        sizes[full_path] = info.size if info.size is not None else recorded_size
+    if not paths:
+        raise FileNotFoundError(f"Hudi table {source} has no reachable live Parquet base files")
+
+    paths.sort()
+    schema = pq.read_schema(paths[0], filesystem=location.filesystem)
+    columns = tuple(field.name for field in schema if not field.name.startswith("_hoodie_"))
+    raw_parts = (properties.get("hoodie.table.partition.fields")
+                 or properties.get("hoodie.datasource.write.partitionpath.field") or "")
+    partition_columns = tuple(
+        item.split(":", 1)[0].strip() for item in raw_parts.split(",") if item.strip()
+    )
+    uri = _local_path(str(source)) if _is_local(str(source)) else str(source).rstrip("/")
+    return TableSource(
+        format="hudi", location=uri, filesystem=location.filesystem, root=root,
+        files=tuple(paths), sizes=sizes, snapshot=latest_snapshot,
+        columns=columns, partition_columns=partition_columns,
+        identifier=properties.get("hoodie.table.name") or None,
+        properties=properties,
+    )
+
+
 def _uri_for(source: str, path: str, root: str, filesystem_given: bool) -> str:
     """The table root as a URI the table library can open."""
 
@@ -362,7 +507,7 @@ def open_table(
     if found is None:
         return None
     table_format, root = found
-    if table_format not in ("delta", "iceberg"):
+    if table_format not in ("delta", "iceberg", "hudi"):
         raise TableFormatError(table_format, root, source)
     uri = _uri_for(str(source), location.path, root, filesystem is not None)
     relative = posixpath.relpath(location.path.rstrip("/"), root.rstrip("/") or ".")
@@ -371,6 +516,8 @@ def open_table(
         deltalake = _require("deltalake", "delta")
         table = deltalake.DeltaTable(uri, storage_options=dict(storage_options or {}) or None)
         return from_delta(table, filesystem=filesystem), prefix
+    if table_format == "hudi":
+        return from_hudi(uri, filesystem=filesystem), prefix
     pyiceberg_table = _require("pyiceberg.table", "iceberg")
     metadata = f"{uri}/metadata/{_iceberg_metadata_file(location.filesystem, root)}"
     table = pyiceberg_table.StaticTable.from_metadata(metadata, properties=dict(storage_options or {}))
@@ -554,6 +701,36 @@ def delta_optimize_sql(
     return f"OPTIMIZE {table}{condition} ZORDER BY ({columns})"
 
 
+def hudi_clustering_options(plan: RewritePlan) -> dict[str, str]:
+    """Hudi writer/clustering options that sort files by the plan."""
+
+    _table_info(plan, "hudi")
+    return {
+        "hoodie.clustering.inline": "true",
+        "hoodie.clustering.plan.strategy.sort.columns": ",".join(_keys(plan)),
+    }
+
+
+def hudi_clustering_sql(
+    plan: RewritePlan, table: str | None = None, *, predicate: str | None = None,
+) -> str:
+    """Spark SQL ``CALL run_clustering(...)`` for an Apache Hudi table."""
+
+    info = _table_info(plan, "hudi")
+    target = table or info.get("identifier")
+    arguments: list[str] = []
+    if target:
+        arguments.append(f"table => {_literal(target)}")
+    elif info.get("location"):
+        arguments.append(f"path => {_literal(info['location'])}")
+    else:
+        raise ValueError("pass table=: the plan does not record a Hudi table name or location")
+    if predicate:
+        arguments.append(f"predicate => {_literal(predicate)}")
+    arguments.append(f"order => {_literal(','.join(_keys(plan)))}")
+    return f"CALL run_clustering({', '.join(arguments)})"
+
+
 def table_commands(
     plan: RewritePlan, *, table: str | None = None,
     target_file_size: int | str | None = None,
@@ -566,7 +743,11 @@ def table_commands(
         if name is None:
             catalog = info.get("catalog") or "<catalog>"
             name = f"{catalog}.{info.get('identifier') or '<namespace>.<table>'}"
+        size_argument = (f", target_file_size={parse_size(target_file_size)}"
+                         if target_file_size is not None else "")
         return {
+            "oparq + PyIceberg: sort by the whole plan (atomic replace snapshot)":
+                f"oparq.tables.rewrite_iceberg(table, plan{size_argument})",
             "Spark SQL: set the table's write order": iceberg_write_order_sql(plan, name),
             "Spark SQL: sort existing files": iceberg_rewrite_sql(
                 plan, name, target_file_size=target_file_size),
@@ -587,16 +768,28 @@ def table_commands(
             "delta-rs: Z-order on the leading key":
                 f"DeltaTable({location!r}).optimize.z_order({columns!r}{size})",
         }
-    raise ValueError("this plan was not fitted on a Delta Lake or Iceberg table")
+    if info.get("format") == "hudi":
+        options = hudi_clustering_options(plan)
+        props = "\n".join(f"{key}={value}" for key, value in options.items())
+        return {
+            "Spark SQL: cluster existing files": hudi_clustering_sql(plan, table),
+            "Hudi write config: cluster on write": props,
+        }
+    raise ValueError("this plan was not fitted on a Delta Lake, Iceberg or Hudi table")
 
 
 # --- Sorted rewrite of a Delta table, committed like OPTIMIZE --------------------
 
 # Reader features whose files oparq can read and rewrite unchanged.
 _DELTA_READER_FEATURES = {"timestampNtz", "v2Checkpoint", "vacuumProtocolCheck",
-                          "typeWidening", "typeWidening-preview"}
+                          "typeWidening", "typeWidening-preview", "columnMapping"}
 # Writer features that a plain file rewrite would violate.
-_DELTA_BLOCKED_FEATURES = {"deletionVectors", "columnMapping", "rowTracking",
+# - deletionVectors: deltalake 1.6 omits DV descriptors from get_add_actions and
+#   cannot apply DVs on read or pass them on RemoveAction.
+# - rowTracking: deltalake AddAction does not expose baseRowId / defaultRowCommitVersion.
+# - icebergCompat*: committing through create_write_transaction does not update
+#   the companion UniForm Iceberg metadata.
+_DELTA_BLOCKED_FEATURES = {"deletionVectors", "rowTracking",
                            "icebergCompatV1", "icebergCompatV2", "icebergWriterCompatV1"}
 _STATS_STRING_LIMIT = 32
 _PLAN_METADATA = b"oparq.sort_plan"
@@ -635,18 +828,87 @@ class DeltaRewriteResult:
         return max(versions) if versions else None
 
 
+@dataclass(frozen=True)
+class IcebergPartitionRewrite:
+    """One partition of ``rewrite_iceberg``: its files before and after."""
+
+    partition: dict[str, Any]
+    files_removed: int
+    files_added: int
+    bytes_before: int
+    bytes_after: int
+    rows: int
+    snapshot_id: int | None
+    skipped: bool = False
+
+
+@dataclass(frozen=True)
+class IcebergRewriteResult:
+    location: str
+    partitions: tuple[IcebergPartitionRewrite, ...]
+
+    @property
+    def bytes_before(self) -> int:
+        return sum(item.bytes_before for item in self.partitions if not item.skipped)
+
+    @property
+    def bytes_after(self) -> int:
+        return sum(item.bytes_after for item in self.partitions if not item.skipped)
+
+    @property
+    def snapshot_id(self) -> int | None:
+        snapshots = [item.snapshot_id for item in self.partitions if item.snapshot_id is not None]
+        return snapshots[-1] if snapshots else None
+
+
 def _check_delta_protocol(table: Any) -> None:
     protocol = table.protocol()
     reader = set(protocol.reader_features or ())
     writer = set(protocol.writer_features or ())
     mapping = (table.metadata().configuration or {}).get("delta.columnMapping.mode", "none")
     blocked = sorted((reader - _DELTA_READER_FEATURES) | (writer & _DELTA_BLOCKED_FEATURES))
-    if protocol.min_reader_version > 3 or blocked or mapping not in (None, "none"):
+    bad_mapping = mapping not in (None, "none", "name", "id")
+    if protocol.min_reader_version > 3 or blocked or bad_mapping:
         detail = ", ".join(blocked) or f"column mapping mode {mapping}"
         raise ValueError(
             f"rewrite_delta does not rewrite tables with {detail}: their files carry "
             "information a plain rewrite would lose. Use OPTIMIZE ... ZORDER BY instead "
             "(delta_optimize_sql, or DeltaTable.optimize.z_order with zorder_columns).")
+
+
+def _delta_physical_schema(
+    delta_schema: Any, arrow_schema: pa.Schema, mapping: str | None,
+) -> tuple[pa.Schema, dict[str, str]]:
+    """Map logical Delta schema to physical Parquet schema (preserving field IDs)."""
+
+    if mapping not in ("name", "id"):
+        return arrow_schema, {field.name: field.name for field in arrow_schema}
+
+    def map_field(delta_field: Any, arrow_field: pa.Field) -> pa.Field:
+        meta_src = delta_field.metadata or {}
+        phys_raw = meta_src.get("delta.columnMapping.physicalName")
+        phys_name = str(phys_raw).strip('"') if phys_raw else arrow_field.name
+        field_id = meta_src.get("delta.columnMapping.id")
+        meta = dict(arrow_field.metadata or {})
+        if field_id is not None:
+            meta[_FIELD_ID] = str(field_id).encode("utf-8")
+        arrow_type = arrow_field.type
+        delta_type = getattr(delta_field, "type", None)
+        if pa.types.is_struct(arrow_type) and hasattr(delta_type, "fields"):
+            children = [
+                map_field(d_child, a_child)
+                for d_child, a_child in zip(delta_type.fields, arrow_type)
+            ]
+            arrow_type = pa.struct(children)
+        return pa.field(phys_name, arrow_type, nullable=arrow_field.nullable, metadata=meta or None)
+
+    fields = []
+    logical_to_physical: dict[str, str] = {}
+    for delta_field, arrow_field in zip(delta_schema.fields, arrow_schema):
+        mapped = map_field(delta_field, arrow_field)
+        fields.append(mapped)
+        logical_to_physical[arrow_field.name] = mapped.name
+    return pa.schema(fields, metadata=arrow_schema.metadata), logical_to_physical
 
 
 def _delta_partition_string(value: Any) -> str | None:
@@ -684,6 +946,61 @@ def _milliseconds(scalar: pa.Scalar, *, ceiling: bool) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond // 1000:03d}Z"
 
 
+class _DeltaStatsAccumulator:
+    """Streaming exact per-file Delta statistics accumulator."""
+
+    def __init__(self, schema: pa.Schema) -> None:
+        self.schema = schema
+        self.num_rows = 0
+        self.nulls: dict[str, int] = {}
+        self.minimum: dict[str, Any] = {}
+        self.maximum: dict[str, Any] = {}
+        self._omitted: set[str] = set()
+        for field in schema:
+            if not pa.types.is_nested(field.type):
+                self.nulls[field.name] = 0
+
+    def update(self, batch: pa.RecordBatch | pa.Table) -> None:
+        import pyarrow.compute as pc
+
+        self.num_rows += batch.num_rows
+        for name, column in zip(batch.schema.names, batch.columns):
+            kind = column.type
+            if pa.types.is_nested(kind):
+                continue
+            self.nulls[name] = self.nulls.get(name, 0) + column.null_count
+            if column.null_count == len(column) or name in self._omitted:
+                continue
+            signed = pa.types.is_integer(kind) and pa.types.is_signed_integer(kind)
+            utc = pa.types.is_timestamp(kind) and kind.tz in ("UTC", "+00:00", "Etc/UTC")
+            text = pa.types.is_string(kind) or pa.types.is_large_string(kind)
+            if not (signed or utc or text or pa.types.is_date32(kind)):
+                continue
+            bounds = pc.min_max(column)
+            low_s, high_s = bounds["min"], bounds["max"]
+            if utc:
+                low = _milliseconds(low_s, ceiling=False)
+                high = _milliseconds(high_s, ceiling=True)
+            else:
+                low, high = low_s.as_py(), high_s.as_py()
+                if text and max(len(low), len(high)) > _STATS_STRING_LIMIT:
+                    self._omitted.add(name)
+                    self.minimum.pop(name, None)
+                    self.maximum.pop(name, None)
+                    continue
+                if pa.types.is_date32(kind):
+                    low, high = low.isoformat(), high.isoformat()
+            if name not in self.minimum or low < self.minimum[name]:
+                self.minimum[name] = low
+            if name not in self.maximum or high > self.maximum[name]:
+                self.maximum[name] = high
+
+    def to_json(self) -> str:
+        return json.dumps({"numRecords": self.num_rows, "minValues": self.minimum,
+                           "maxValues": self.maximum, "nullCount": self.nulls},
+                          separators=(",", ":"))
+
+
 def _delta_stats(table: pa.Table) -> str:
     """Exact per-file statistics in the Delta log's JSON form.
 
@@ -693,41 +1010,13 @@ def _delta_stats(table: pa.Table) -> str:
     milliseconds). Floats are omitted (NaN ordering differs between writers).
     """
 
-    import pyarrow.compute as pc
-
-    minimum: dict[str, Any] = {}
-    maximum: dict[str, Any] = {}
-    nulls: dict[str, int] = {}
-    for name, column in zip(table.column_names, table.columns):
-        kind = column.type
-        if pa.types.is_nested(kind):
-            continue
-        nulls[name] = column.null_count
-        if column.null_count == len(column):
-            continue
-        signed = pa.types.is_integer(kind) and pa.types.is_signed_integer(kind)
-        utc = pa.types.is_timestamp(kind) and kind.tz in ("UTC", "+00:00", "Etc/UTC")
-        text = pa.types.is_string(kind) or pa.types.is_large_string(kind)
-        if not (signed or utc or text or pa.types.is_date32(kind)):
-            continue
-        bounds = pc.min_max(column)
-        low, high = bounds["min"], bounds["max"]
-        if utc:
-            minimum[name], maximum[name] = (_milliseconds(low, ceiling=False),
-                                            _milliseconds(high, ceiling=True))
-            continue
-        low, high = low.as_py(), high.as_py()
-        if text and max(len(low), len(high)) > _STATS_STRING_LIMIT:
-            continue
-        if pa.types.is_date32(kind):
-            low, high = low.isoformat(), high.isoformat()
-        minimum[name], maximum[name] = low, high
-    return json.dumps({"numRecords": table.num_rows, "minValues": minimum,
-                       "maxValues": maximum, "nullCount": nulls}, separators=(",", ":"))
+    accumulator = _DeltaStatsAccumulator(table.schema)
+    accumulator.update(table)
+    return accumulator.to_json()
 
 
-def _matches(partition: Mapping[str, str | None],
-             selections: Sequence[Mapping[str, str | None]] | None) -> bool:
+def _matches(partition: Mapping[str, Any],
+             selections: Sequence[Mapping[str, Any]] | None) -> bool:
     if selections is None:
         return True
     return any(all(partition.get(key) == value for key, value in selection.items())
@@ -751,6 +1040,240 @@ def _already_sorted(source: TableSource, paths: Sequence[str], plan: RewritePlan
     return True
 
 
+def _write_parquet_batches(
+    filesystem: fs.FileSystem,
+    target: str,
+    schema: pa.Schema,
+    batches: Sequence[pa.RecordBatch] | Iterator[pa.RecordBatch],
+    *,
+    sort_keys: Sequence[str],
+    recorded_keys: Sequence[str],
+    plan: RewritePlan,
+    compression: Any,
+    compression_level: Any,
+    row_group_size: int | None,
+    compute_delta_stats: bool = False,
+) -> tuple[int, str | None]:
+    """Write batches to ``target`` atomically, preserving field metadata and oparq plan."""
+
+    import uuid
+
+    import pyarrow.parquet as pq
+
+    from .storage import compression_metadata, effective_compression_level, hidden_sibling
+
+    effective_level = effective_compression_level(compression, compression_level)
+    metadata = dict(schema.metadata or {})
+    metadata[_PLAN_METADATA] = json.dumps({
+        "algorithm": plan.algorithm,
+        "sort_keys": list(recorded_keys),
+        "prefix_keys": list(plan.prefix_keys),
+        "null_placement": plan.null_placement,
+        "value_order": plan.value_order,
+    }, separators=(",", ":")).encode("utf-8")
+    metadata[b"oparq.compression"] = compression_metadata(compression, effective_level)
+    annotated = schema.with_metadata(metadata)
+    sorting_columns = (
+        pq.SortingColumn.from_ordering(
+            annotated,
+            [(name, "ascending") for name in sort_keys],
+            null_placement=plan.null_placement,
+        )
+        if sort_keys and hasattr(pq, "SortingColumn") else None
+    )
+    is_local = isinstance(filesystem, fs.LocalFileSystem)
+    if is_local:
+        Path(target).parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = hidden_sibling(target, f"oparq-{uuid.uuid4().hex}.tmp")
+    stream = None if is_local else filesystem.open_output_stream(temporary_path)
+    sink: Any = temporary_path if is_local else stream
+    stats = _DeltaStatsAccumulator(schema) if compute_delta_stats else None
+    group_rows = row_group_size or 1_048_576
+    try:
+        writer = pq.ParquetWriter(
+            sink, annotated, compression=compression, compression_level=effective_level,
+            sorting_columns=sorting_columns,
+        )
+        try:
+            wrote_any = False
+            for batch in batches:
+                if batch.num_rows == 0:
+                    continue
+                if stats is not None:
+                    stats.update(batch)
+                writer.write_batch(batch, row_group_size=group_rows)
+                wrote_any = True
+            if not wrote_any:
+                writer.write_table(pa.Table.from_batches([], schema=annotated),
+                                   row_group_size=group_rows)
+        finally:
+            writer.close()
+        if stream is not None:
+            stream.close()
+        if is_local:
+            os.replace(temporary_path, target)
+        else:
+            filesystem.move(temporary_path, target)
+    finally:
+        if stream is not None and not stream.closed:
+            stream.close()
+        if filesystem.get_file_info(temporary_path).type == fs.FileType.File:
+            try:
+                filesystem.delete_file(temporary_path)
+            except OSError:
+                pass
+    size = filesystem.get_file_info(target).size
+    return size, (stats.to_json() if stats is not None else None)
+
+
+def _write_sorted_partition(
+    paths: Sequence[str],
+    *,
+    read_filesystem: fs.FileSystem,
+    write_filesystem: fs.FileSystem,
+    read_schema: pa.Schema,
+    sort_keys: Sequence[str],
+    recorded_keys: Sequence[str],
+    plan: RewritePlan,
+    before_bytes: int,
+    target_bytes: int,
+    compression: Any,
+    compression_level: Any,
+    row_group_size: int | None,
+    make_target: Callable[[int], tuple[str, str]],
+    sort_backend: str = "arrow",
+    memory_limit: str = "6GB",
+    temp_directory: str | Path | None = None,
+    max_temp_directory_size: str = "18GB",
+    duckdb_threads: int = 4,
+    compute_delta_stats: bool = False,
+    read_batches: Callable[[], Iterator[pa.RecordBatch]] | None = None,
+) -> tuple[list[tuple[str, str, int, str | None]], int]:
+    """Read, sort (Arrow or DuckDB spilling), split and write one partition's files."""
+
+    import contextlib
+    import math
+
+    import pyarrow.dataset as ds
+    import pyarrow.parquet as pq
+
+    from .core import apply_plan
+
+    if sort_backend not in ("arrow", "duckdb"):
+        raise ValueError("sort_backend must be 'arrow' or 'duckdb'")
+
+    written: list[tuple[str, str, int, str | None]] = []
+    try:
+        if sort_backend == "duckdb":
+            from .engines import duckdb_sorted_batches
+
+            total_rows = sum(pq.read_metadata(path, filesystem=read_filesystem).num_rows
+                             for path in paths)
+            count = max(1, min(math.ceil(before_bytes / target_bytes), total_rows or 1))
+            step = math.ceil(total_rows / count) if total_rows else 0
+            source_batches = (
+                read_batches() if read_batches is not None else
+                ds.dataset(paths, schema=read_schema, filesystem=read_filesystem,
+                           format="parquet").to_batches()
+            )
+            with contextlib.ExitStack() as stack:
+                if temp_directory is None:
+                    spill_dir: str | Path = stack.enter_context(
+                        tempfile.TemporaryDirectory(prefix="oparq-table-sort-")
+                    )
+                else:
+                    spill_dir = stack.enter_context(
+                        tempfile.TemporaryDirectory(prefix="oparq-part-", dir=str(temp_directory))
+                    )
+                sorted_iter = stack.enter_context(duckdb_sorted_batches(
+                    read_schema, source_batches, sort_keys,
+                    temp_directory=spill_dir,
+                    memory_limit=memory_limit,
+                    max_temp_directory_size=max_temp_directory_size,
+                    threads=duckdb_threads,
+                    null_placement=plan.null_placement,
+                ))
+                piece_index = 0
+                piece_rows = 0
+                buffer: list[pa.RecordBatch] = []
+                observed_rows = 0
+
+                def flush() -> None:
+                    nonlocal piece_index, piece_rows, buffer
+                    raw, target = make_target(piece_index)
+                    size, stats = _write_parquet_batches(
+                        write_filesystem, target, read_schema, buffer,
+                        sort_keys=sort_keys, recorded_keys=recorded_keys, plan=plan,
+                        compression=compression, compression_level=compression_level,
+                        row_group_size=row_group_size, compute_delta_stats=compute_delta_stats,
+                    )
+                    written.append((raw, target, size, stats))
+                    piece_index += 1
+                    piece_rows = 0
+                    buffer = []
+
+                for batch in sorted_iter:
+                    offset = 0
+                    remaining = batch.num_rows
+                    observed_rows += remaining
+                    while remaining > 0:
+                        if step and piece_rows >= step:
+                            flush()
+                        take = min(remaining, step - piece_rows) if step else remaining
+                        buffer.append(batch.slice(offset, take))
+                        piece_rows += take
+                        offset += take
+                        remaining -= take
+                if buffer or not written:
+                    flush()
+                return written, observed_rows
+
+        if read_batches is not None:
+            rows = pa.Table.from_batches(list(read_batches()), schema=read_schema)
+        else:
+            rows = ds.dataset(paths, schema=read_schema, filesystem=read_filesystem,
+                              format="parquet").to_table()
+        physical_plan = SortPlan(
+            requested_algorithm=plan.algorithm, algorithm=plan.algorithm,
+            sort_keys=tuple(sort_keys), prefix_keys=(), profiles=(),
+            total_rows=rows.num_rows, sampled_rows=plan.sampled_rows,
+            null_placement=plan.null_placement, note="learned plan applied by oparq.tables",
+        )
+        ordered = apply_plan(rows, physical_plan)
+        count = max(1, min(math.ceil(before_bytes / target_bytes), ordered.num_rows or 1))
+        step = math.ceil(ordered.num_rows / count) if ordered.num_rows else 0
+        use_io_write = tuple(recorded_keys) == tuple(sort_keys)
+        if use_io_write:
+            from .io import write as io_write
+        for index, start in enumerate(range(0, max(ordered.num_rows, 1), max(step, 1))):
+            piece = ordered.slice(start, step) if step else ordered
+            raw, target = make_target(index)
+            if use_io_write:
+                result = io_write(
+                    piece, target, filesystem=write_filesystem,
+                    plan=_bind(plan, piece), row_group_size=row_group_size,
+                    compression=compression, compression_level=compression_level,
+                )
+                size = result.file_size
+                stats = _delta_stats(piece) if compute_delta_stats else None
+            else:
+                size, stats = _write_parquet_batches(
+                    write_filesystem, target, read_schema, piece.to_batches(),
+                    sort_keys=sort_keys, recorded_keys=recorded_keys, plan=plan,
+                    compression=compression, compression_level=compression_level,
+                    row_group_size=row_group_size, compute_delta_stats=compute_delta_stats,
+                )
+            written.append((raw, target, size, stats))
+        return written, ordered.num_rows
+    except BaseException:
+        for _, target, _, _ in written:
+            try:
+                write_filesystem.delete_file(target)
+            except OSError:
+                pass
+        raise
+
+
 def rewrite_delta(
     table: Any, plan: RewritePlan, *,
     partitions: Sequence[Mapping[str, str | None]] | None = None,
@@ -759,19 +1282,27 @@ def rewrite_delta(
     row_group_size: int | None = None,
     storage_options: Mapping[str, str] | None = None,
     filesystem: fs.FileSystem | None = None,
+    sort_backend: str = "arrow",
+    memory_limit: str = "6GB",
+    temp_directory: str | Path | None = None,
+    max_temp_directory_size: str = "18GB",
+    duckdb_threads: int = 4,
+    workers: int = 1,
     max_attempts: int = 5,
     force: bool = False,
 ) -> DeltaRewriteResult:
     """Sort a Delta table's files by ``plan``, committed like ``OPTIMIZE``.
 
-    For each partition (one at a time, in memory), the live files are read,
-    sorted by the plan, written beside them as files of about
-    ``target_file_size``, and swapped in by a delta-rs transaction that
-    removes exactly the files read and marks the change as a rewrite
-    (``dataChange=false``), so streaming readers and change data feed ignore
-    it. Each partition is its own commit, so an interrupted run keeps the
-    partitions already done; a rerun skips files oparq already wrote with
-    these keys (``force`` rewrites them anyway).
+    For each partition, the live files are read, sorted by the plan (in memory
+    with Arrow, or spilling to disk with ``sort_backend="duckdb"``), written
+    beside them as files of about ``target_file_size``, and swapped in by a
+    delta-rs transaction that removes exactly the files read and marks the
+    change as a rewrite (``dataChange=false``), so streaming readers and change
+    data feed ignore it. Each partition is its own commit, so an interrupted
+    run keeps the partitions already done; a rerun skips files oparq already
+    wrote with these keys (``force`` rewrites them anyway). Set ``workers > 1``
+    to sort and write multiple partitions concurrently while serializing log
+    commits.
 
     The commit is optimistic: before committing, the table is reloaded and
     every file read must still be live; the commit then fails rather than
@@ -782,18 +1313,15 @@ def rewrite_delta(
 
     ``partitions`` selects partitions by their log values, e.g.
     ``[{"day": "2024-01-01"}]`` (``None`` for a null value). Codec and level
-    default to the plan's. Tables with deletion vectors, column mapping, row
-    tracking or Iceberg compatibility are refused: use ``OPTIMIZE ... ZORDER
-    BY`` (``delta_optimize_sql``) for those.
+    default to the plan's. Tables with ``columnMapping`` (``name`` or ``id``
+    mode) are supported with physical column names and ``PARQUET:field_id``
+    preserved. Tables with deletion vectors, row tracking or Iceberg
+    compatibility (UniForm) are refused: use ``OPTIMIZE ... ZORDER BY``
+    (``delta_optimize_sql``) for those.
     """
 
-    import math
     import time
     import uuid
-
-    import pyarrow.dataset as ds
-
-    from .io import write
 
     deltalake = _require("deltalake", "delta")
     transaction = _require("deltalake.transaction", "delta")
@@ -804,17 +1332,31 @@ def rewrite_delta(
     keys = _keys(plan)
     if max_attempts <= 0:
         raise ValueError("max_attempts must be positive")
+    if workers <= 0:
+        raise ValueError("workers must be positive")
+    if sort_backend not in ("arrow", "duckdb"):
+        raise ValueError("sort_backend must be 'arrow' or 'duckdb'")
     target_bytes = parse_size(target_file_size)
     if not isinstance(table, deltalake.DeltaTable):
         table = deltalake.DeltaTable(str(table), storage_options=dict(storage_options or {}) or None)
     _check_delta_protocol(table)
     source = from_delta(table, filesystem=filesystem)
     partition_columns = list(source.partition_columns)
-    schema = pa.schema(table.schema().to_arrow())
-    data_schema = pa.schema([field for field in schema if field.name not in partition_columns])
-    missing = sorted(set(keys) - set(data_schema.names))
+    mapping_mode = (table.metadata().configuration or {}).get("delta.columnMapping.mode", "none")
+    arrow_schema = pa.schema(table.schema().to_arrow())
+    physical_schema, logical_to_physical = _delta_physical_schema(
+        table.schema(), arrow_schema, mapping_mode,
+    )
+    physical_partition_names = {logical_to_physical[name] for name in partition_columns}
+    data_schema = pa.schema(
+        [field for field in physical_schema if field.name not in physical_partition_names],
+        metadata=physical_schema.metadata,
+    )
+    logical_data_names = [field.name for field in arrow_schema if field.name not in partition_columns]
+    missing = sorted(set(keys) - set(logical_data_names))
     if missing:
         raise ValueError(f"plan keys are not data columns of this table: {missing}")
+    physical_sort_keys = tuple(logical_to_physical[key] for key in keys)
     actions = pa.table(table.get_add_actions(flatten=True)).to_pylist()
     raw_partitions = {frozenset(item.items()) for item in table.partitions()} if partition_columns else {frozenset()}
     groups: dict[frozenset, list[tuple[str, str, int]]] = {}
@@ -827,43 +1369,60 @@ def rewrite_delta(
     settings = {"compression": plan.compression if compression is None else compression,
                 "compression_level": (plan.compression_level if compression_level is None
                                       else compression_level)}
-    results = []
-    for values in sorted(groups, key=lambda item: sorted((k, v or "") for k, v in item)):
+    ordered_keys = [
+        values for values in sorted(groups, key=lambda item: sorted((k, v or "") for k, v in item))
+        if _matches(dict(values), partitions)
+    ]
+    commit_lock = threading.Lock()
+    committed_any = False
+
+    def process_partition(values: frozenset) -> DeltaPartitionRewrite:
+        nonlocal committed_any
         partition = dict(values)
         files = groups[values]
-        if not _matches(partition, partitions):
-            continue
         paths = [path for _, path, _ in files]
         before = sum(size for _, _, size in files)
         if not force and _already_sorted(source, paths, plan):
-            results.append(DeltaPartitionRewrite(partition, 0, 0, before, before, 0, None, True))
-            continue
-        rows = ds.dataset(paths, schema=data_schema, filesystem=source.filesystem,
-                          format="parquet").to_table()
-        ordered = sort_rows(rows, plan)
-        count = max(1, min(math.ceil(before / target_bytes), ordered.num_rows or 1))
-        step = math.ceil(ordered.num_rows / count) if ordered.num_rows else 0
+            return DeltaPartitionRewrite(partition, 0, 0, before, before, 0, None, True)
         directory = posixpath.dirname(files[0][0])
-        written: list[tuple[str, str, int, pa.Table]] = []
+
+        def make_target(_index: int) -> tuple[str, str]:
+            name = f"part-{uuid.uuid4().hex}-oparq.parquet"
+            raw = f"{directory}/{name}" if directory else name
+            target = posixpath.join(source.root, unquote(raw))
+            return raw, target
+
+        written, row_count = _write_sorted_partition(
+            paths,
+            read_filesystem=source.filesystem,
+            write_filesystem=source.filesystem,
+            read_schema=data_schema,
+            sort_keys=physical_sort_keys,
+            recorded_keys=keys,
+            plan=plan,
+            before_bytes=before,
+            target_bytes=target_bytes,
+            compression=settings["compression"],
+            compression_level=settings["compression_level"],
+            row_group_size=row_group_size,
+            make_target=make_target,
+            sort_backend=sort_backend,
+            memory_limit=memory_limit,
+            temp_directory=temp_directory,
+            max_temp_directory_size=max_temp_directory_size,
+            duckdb_threads=duckdb_threads,
+            compute_delta_stats=True,
+        )
         committing = False
         try:
-            for start in range(0, max(ordered.num_rows, 1), max(step, 1)):
-                piece = ordered.slice(start, step) if step else ordered
-                name = f"part-{uuid.uuid4().hex}-oparq.parquet"
-                raw = f"{directory}/{name}" if directory else name
-                target = posixpath.join(source.root, unquote(raw))
-                # The slice is already in order (a stable re-sort keeps it); the
-                # file records the plan, so a rerun can skip it.
-                result = write(piece, target, filesystem=source.filesystem,
-                               plan=_bind(plan, piece), row_group_size=row_group_size,
-                               **settings)
-                written.append((raw, target, result.file_size, piece))
             now = int(time.time() * 1000)
-            partition_values = {key: value for key, value in partition.items()}
+            # Column-mapped Delta logs key partitionValues by physical column name.
+            partition_values = {logical_to_physical.get(key, key): value
+                                for key, value in partition.items()}
             # Actions take decoded paths; delta-rs encodes them in the log.
             commit = [transaction.AddAction(unquote(raw), size, partition_values, now, False,
-                                            _delta_stats(piece))
-                      for raw, _, size, piece in written]
+                                            stats or "{}")
+                      for raw, _, size, stats in written]
             commit += [transaction.RemoveAction(unquote(raw), False, now, size, partition_values)
                        for raw, _, size in files]
             removed = {raw for raw, _, _ in files}
@@ -871,29 +1430,34 @@ def rewrite_delta(
                 max_commit_retries=0,
                 custom_metadata={"oparq.operation": "sorted rewrite",
                                  "oparq.sort_keys": json.dumps(list(keys))})
-            for attempt in range(max_attempts):
-                if attempt:
+            with commit_lock:
+                if committed_any:
                     table.update_incremental()
-                live = set(pa.table(table.get_add_actions(flatten=True)).column("path").to_pylist())
-                if not removed <= live:
-                    raise RuntimeError(
-                        f"partition {partition or '(table)'} changed while it was rewritten "
-                        "(a concurrent delete, update or compaction); nothing was committed")
-                try:
-                    committing = True
-                    table.create_write_transaction(
-                        commit, mode="append", schema=table.schema(),
-                        partition_by=partition_columns or None, commit_properties=properties)
-                    committing = False
-                    break
-                except exceptions.CommitFailedError:
-                    # Another commit took this version: nothing of ours landed.
-                    committing = False
-                    continue
-            else:
-                raise RuntimeError(f"could not commit partition {partition or '(table)'} after "
-                                   f"{max_attempts} attempts: the table kept changing")
-            table.update_incremental()
+                for attempt in range(max_attempts):
+                    if attempt:
+                        table.update_incremental()
+                    live = set(pa.table(table.get_add_actions(flatten=True)).column("path").to_pylist())
+                    if not removed <= live:
+                        raise RuntimeError(
+                            f"partition {partition or '(table)'} changed while it was rewritten "
+                            "(a concurrent delete, update or compaction); nothing was committed")
+                    try:
+                        committing = True
+                        table.create_write_transaction(
+                            commit, mode="append", schema=table.schema(),
+                            partition_by=partition_columns or None, commit_properties=properties)
+                        committing = False
+                        break
+                    except exceptions.CommitFailedError:
+                        # Another commit took this version: nothing of ours landed.
+                        committing = False
+                        continue
+                else:
+                    raise RuntimeError(f"could not commit partition {partition or '(table)'} after "
+                                       f"{max_attempts} attempts: the table kept changing")
+                table.update_incremental()
+                committed_any = True
+                version = table.version()
         except BaseException:
             # After any other commit error the outcome is unknown, so the files
             # stay: if they were committed the table needs them, and if not,
@@ -905,15 +1469,333 @@ def rewrite_delta(
                     except OSError:
                         pass
             raise
-        results.append(DeltaPartitionRewrite(
+        return DeltaPartitionRewrite(
             partition, len(files), len(written), before, sum(size for _, _, size, _ in written),
-            ordered.num_rows, table.version()))
+            row_count, version)
+
+    if workers == 1 or len(ordered_keys) <= 1:
+        results = [process_partition(values) for values in ordered_keys]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(process_partition, ordered_keys))
     return DeltaRewriteResult(source.location, tuple(results))
 
 
+# --- Native sorted rewrite of an Iceberg table (atomic REPLACE snapshot) ---------
+
+def _iceberg_replace_producer(
+    transaction: Any, io: Any, snapshot_properties: dict[str, str],
+) -> Any:
+    """Build a PyIceberg snapshot producer that commits an Operation.REPLACE snapshot."""
+
+    snapshots = _require("pyiceberg.table.snapshots", "iceberg")
+    snapshot_mod = _require("pyiceberg.table.update.snapshot", "iceberg")
+
+    class _ReplaceDataFiles(snapshot_mod._OverwriteFiles):
+        def _validate_concurrency(self) -> None:
+            # REPLACE only swaps the exact files we read; concurrent appends
+            # are safe, and _validate_required_deletes still rejects any
+            # concurrent delete/compaction of our source files.
+            return None
+
+        def _summary(self, properties: dict[str, str] = snapshot_mod.EMPTY_DICT) -> Any:
+            original = self._operation
+            self._operation = snapshots.Operation.OVERWRITE
+            try:
+                summary = super()._summary(properties)
+            finally:
+                self._operation = original
+            return snapshots.Summary(
+                operation=snapshots.Operation.REPLACE,
+                **summary.additional_properties,
+            )
+
+    return _ReplaceDataFiles(
+        operation=snapshots.Operation.REPLACE,
+        transaction=transaction,
+        io=io,
+        snapshot_properties=snapshot_properties,
+    )
+
+
+def rewrite_iceberg(
+    table: Any, plan: RewritePlan, *,
+    partitions: Sequence[Mapping[str, Any]] | None = None,
+    target_file_size: int | str = "512MiB",
+    compression: Any = None, compression_level: Any = None,
+    row_group_size: int | None = None,
+    sort_backend: str = "arrow",
+    memory_limit: str = "6GB",
+    temp_directory: str | Path | None = None,
+    max_temp_directory_size: str = "18GB",
+    duckdb_threads: int = 4,
+    workers: int = 1,
+    max_attempts: int = 5,
+    force: bool = False,
+    update_sort_order: bool = False,
+) -> IcebergRewriteResult:
+    """Sort an Iceberg table's files by ``plan``, committing ``replace`` snapshots.
+
+    For each partition, the live Parquet data files are read (resolving renamed
+    columns by ``PARQUET:field_id``), sorted by the plan (in memory with Arrow,
+    or spilling to disk with ``sort_backend="duckdb"``), written into the
+    table's data location as files of about ``target_file_size`` with Iceberg
+    field IDs and column statistics, and swapped in via an atomic Iceberg
+    ``replace`` snapshot (which streaming and incremental readers treat as no
+    data change). Each partition is its own commit, and a rerun skips
+    partitions whose files oparq already wrote with these keys (``force``
+    rewrites them anyway). Set ``workers > 1`` to sort and write multiple
+    partitions concurrently while serializing catalog commits.
+
+    Tables with active position or equality delete files are refused: compact
+    those with Spark ``rewrite_data_files`` (``iceberg_rewrite_sql``). Pass a
+    catalog-backed PyIceberg ``Table`` (not a read-only ``StaticTable``).
+    """
+
+    import uuid
+
+    import pyarrow.parquet as pq
+
+    pyiceberg_manifest = _require("pyiceberg.manifest", "iceberg")
+    pyiceberg_pyarrow = _require("pyiceberg.io.pyarrow", "iceberg")
+    pyiceberg_exceptions = _require("pyiceberg.exceptions", "iceberg")
+    pyiceberg_locations = _require("pyiceberg.table.locations", "iceberg")
+
+    keys = _keys(plan)
+    if max_attempts <= 0:
+        raise ValueError("max_attempts must be positive")
+    if workers <= 0:
+        raise ValueError("workers must be positive")
+    if sort_backend not in ("arrow", "duckdb"):
+        raise ValueError("sort_backend must be 'arrow' or 'duckdb'")
+    owner = getattr(table, "catalog", None)
+    if type(owner).__name__ == "NoopCatalog" or not hasattr(table, "transaction"):
+        raise ValueError("rewrite_iceberg requires a catalog-backed PyIceberg Table "
+                         "(load it via catalog.load_table(...), not StaticTable)")
+
+    target_bytes = parse_size(target_file_size)
+    tasks = list(table.scan().plan_files())
+    if any(task.delete_files for task in tasks):
+        raise ValueError(
+            "rewrite_iceberg does not rewrite tables with active delete files: "
+            "use Spark rewrite_data_files (iceberg_rewrite_sql) to compact deletes first."
+        )
+    non_parquet = [task.file.file_format for task in tasks
+                   if task.file.file_format != pyiceberg_manifest.FileFormat.PARQUET]
+    if non_parquet:
+        raise ValueError(f"rewrite_iceberg supports only Parquet data files (found {non_parquet[0]})")
+
+    source = from_iceberg(table)
+    pa_schema = pyiceberg_pyarrow.schema_to_pyarrow(table.schema(), include_field_ids=True)
+    missing = sorted(set(keys) - set(pa_schema.names))
+    if missing:
+        raise ValueError(f"plan keys are not columns of this Iceberg table: {missing}")
+
+    io = table.io
+    use_io = hasattr(io, "fs_by_scheme") and hasattr(io, "parse_location")
+
+    def place_uri(uri: str) -> str:
+        if not use_io:
+            return _data_location(uri, source.filesystem, decode=False)[1]
+        try:
+            _, _, path = io.parse_location(uri, io.properties)
+        except TypeError:
+            _, _, path = io.parse_location(uri)
+        return path
+
+    specs = table.specs()
+    iceberg_schema = table.schema()
+    groups: dict[tuple[int, tuple[tuple[str, Any], ...]], list[tuple[Any, str]]] = {}
+    group_records: dict[tuple[int, tuple[tuple[str, Any], ...]], Any] = {}
+    for task in tasks:
+        data_file = task.file
+        spec = specs[data_file.spec_id]
+        part_items = tuple(
+            (spec_field.name, data_file.partition[idx])
+            for idx, spec_field in enumerate(spec.fields)
+        )
+        key = (data_file.spec_id, part_items)
+        groups.setdefault(key, []).append((data_file, place_uri(data_file.file_path)))
+        group_records[key] = data_file.partition
+
+    ordered_keys = [
+        key for key in sorted(
+            groups,
+            key=lambda item: (item[0], [(k, "" if v is None else str(v)) for k, v in item[1]]),
+        )
+        if _matches(dict(key[1]), partitions)
+    ]
+
+    props = dict(table.properties or {})
+    default_codec = props.get("write.parquet.compression-codec", plan.compression)
+    default_level = (
+        int(props["write.parquet.compression-level"])
+        if "write.parquet.compression-level" in props else plan.compression_level
+    )
+    settings = {
+        "compression": default_codec if compression is None else compression,
+        "compression_level": default_level if compression_level is None else compression_level,
+    }
+    location_provider = pyiceberg_locations.load_location_provider(
+        table_location=table.metadata.location, table_properties=table.metadata.properties,
+    )
+    partitioning_mod = _require("pyiceberg.partitioning", "iceberg")
+    commit_lock = threading.Lock()
+    committed_any = False
+
+    def _read_iceberg_batches(paths: Sequence[str]) -> Iterator[pa.RecordBatch]:
+        for path in paths:
+            raw_table = pq.read_table(path, filesystem=source.filesystem)
+            logical = source.logical(raw_table)
+            # Align to the table's current Arrow schema (including PARQUET:field_id).
+            columns = []
+            for arrow_field in pa_schema:
+                if arrow_field.name in logical.column_names:
+                    col = logical.column(arrow_field.name)
+                    if col.type != arrow_field.type:
+                        col = col.cast(arrow_field.type)
+                else:
+                    col = pa.nulls(logical.num_rows, type=arrow_field.type)
+                columns.append(col)
+            aligned = pa.Table.from_arrays(columns, schema=pa_schema)
+            yield from aligned.to_batches()
+
+    def process_partition(group_key: tuple[int, tuple[tuple[str, Any], ...]]) -> IcebergPartitionRewrite:
+        nonlocal committed_any
+        spec_id, part_items = group_key
+        partition = dict(part_items)
+        entries = groups[group_key]
+        old_files = [item[0] for item in entries]
+        paths = [item[1] for item in entries]
+        before = sum(item.file_size_in_bytes for item in old_files)
+        if not force and _already_sorted(source, paths, plan):
+            return IcebergPartitionRewrite(partition, 0, 0, before, before, 0, None, True)
+
+        spec = specs[spec_id]
+        partition_record = group_records[group_key]
+        part_key = (
+            partitioning_mod.PartitionKey(
+                field_values=[
+                    partitioning_mod.PartitionFieldValue(spec_field, value)
+                    for spec_field, value in zip(spec.fields, partition_record)
+                ],
+                partition_spec=spec,
+                schema=iceberg_schema,
+            )
+            if spec.fields else None
+        )
+
+        def make_target(_index: int) -> tuple[str, str]:
+            filename = f"part-{uuid.uuid4().hex}-oparq.parquet"
+            uri = location_provider.new_data_location(
+                data_file_name=filename, partition_key=part_key,
+            )
+            return uri, place_uri(uri)
+
+        written, row_count = _write_sorted_partition(
+            paths,
+            read_filesystem=source.filesystem,
+            write_filesystem=source.filesystem,
+            read_schema=pa_schema,
+            sort_keys=keys,
+            recorded_keys=keys,
+            plan=plan,
+            before_bytes=before,
+            target_bytes=target_bytes,
+            compression=settings["compression"],
+            compression_level=settings["compression_level"],
+            row_group_size=row_group_size,
+            make_target=make_target,
+            sort_backend=sort_backend,
+            memory_limit=memory_limit,
+            temp_directory=temp_directory,
+            max_temp_directory_size=max_temp_directory_size,
+            duckdb_threads=duckdb_threads,
+            compute_delta_stats=False,
+            read_batches=lambda: _read_iceberg_batches(paths),
+        )
+        committing = False
+        try:
+            new_data_files = []
+            for uri, _, _, _ in written:
+                df = pyiceberg_pyarrow.parquet_file_to_data_file(table.io, table.metadata, uri)
+                if table.metadata.default_spec_id != spec_id:
+                    df.spec_id = spec_id
+                    df.partition = partition_record
+                new_data_files.append(df)
+            removed_paths = {item.file_path for item in old_files}
+            snapshot_props = {
+                "oparq.operation": "sorted rewrite",
+                "oparq.sort_keys": json.dumps(list(keys)),
+            }
+            with commit_lock:
+                if committed_any:
+                    table.refresh()
+                for attempt in range(max_attempts):
+                    if attempt:
+                        table.refresh()
+                    current_tasks = list(table.scan().plan_files())
+                    if any(task.delete_files for task in current_tasks):
+                        raise RuntimeError(
+                            f"partition {partition or '(table)'} gained delete files while it was "
+                            "rewritten; nothing was committed"
+                        )
+                    live_paths = {task.file.file_path for task in current_tasks}
+                    if not removed_paths <= live_paths:
+                        raise RuntimeError(
+                            f"partition {partition or '(table)'} changed while it was rewritten "
+                            "(a concurrent delete, update or compaction); nothing was committed"
+                        )
+                    try:
+                        committing = True
+                        with table.transaction() as tx:
+                            updater = _iceberg_replace_producer(tx, table.io, snapshot_props)
+                            for old_file in old_files:
+                                updater.delete_data_file(old_file)
+                            for new_file in new_data_files:
+                                updater.append_data_file(new_file)
+                            updater.commit()
+                        committing = False
+                        break
+                    except pyiceberg_exceptions.CommitFailedException:
+                        committing = False
+                        continue
+                else:
+                    raise RuntimeError(f"could not commit partition {partition or '(table)'} after "
+                                       f"{max_attempts} attempts: the table kept changing")
+                table.refresh()
+                committed_any = True
+                snap = table.current_snapshot()
+                snapshot_id = snap.snapshot_id if snap is not None else None
+        except BaseException:
+            if not committing:
+                for _, target, _, _ in written:
+                    try:
+                        source.filesystem.delete_file(target)
+                    except OSError:
+                        pass
+            raise
+        return IcebergPartitionRewrite(
+            partition, len(old_files), len(written), before, sum(size for _, _, size, _ in written),
+            row_count, snapshot_id,
+        )
+
+    if workers == 1 or len(ordered_keys) <= 1:
+        results = [process_partition(key) for key in ordered_keys]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(process_partition, ordered_keys))
+    if update_sort_order:
+        apply_iceberg_sort_order(table, plan)
+    return IcebergRewriteResult(source.location, tuple(results))
+
+
 __all__ = [
-    "DeltaPartitionRewrite", "DeltaRewriteResult", "TableFormatError", "TableSource",
-    "apply_iceberg_sort_order", "delta_optimize_sql", "from_delta", "rewrite_delta", "sort_rows",
-    "from_iceberg", "iceberg_rewrite_sql", "iceberg_sort_order", "iceberg_write_order_sql",
-    "open_table", "table_commands", "table_inventory", "zorder_columns",
+    "DeltaPartitionRewrite", "DeltaRewriteResult", "IcebergPartitionRewrite",
+    "IcebergRewriteResult", "TableFormatError", "TableSource",
+    "apply_iceberg_sort_order", "delta_optimize_sql", "from_delta", "from_hudi",
+    "from_iceberg", "hudi_clustering_options", "hudi_clustering_sql",
+    "iceberg_rewrite_sql", "iceberg_sort_order", "iceberg_write_order_sql",
+    "open_table", "rewrite_delta", "rewrite_iceberg", "sort_rows",
+    "table_commands", "table_inventory", "zorder_columns",
 ]

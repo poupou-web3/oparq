@@ -179,8 +179,8 @@ def _print_table_commands(plan: RewritePlan, spark_table: str | None,
     from .tables import table_commands
 
     info = plan.table
-    name = {"delta": "Delta Lake", "iceberg": "Iceberg"}[info["format"]]
-    version = "version" if info["format"] == "delta" else "snapshot"
+    name = {"delta": "Delta Lake", "iceberg": "Iceberg", "hudi": "Apache Hudi"}[info["format"]]
+    version = {"delta": "version", "iceberg": "snapshot", "hudi": "instant"}[info["format"]]
     print(f"table: {name} {info.get('identifier') or info['location']} "
           f"({version} {info['snapshot']}, {info['files']} live files, {_bytes(info['bytes'])})")
     if info.get("compression_note"):
