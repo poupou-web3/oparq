@@ -116,4 +116,4 @@ jobs:
           name: distributions
           path: dist/
 
-# Publishing deliberately remains a manual, separately authorized operation.
+# Publishing to PyPI runs from .github/workflows/publish.yml on the production branch.
