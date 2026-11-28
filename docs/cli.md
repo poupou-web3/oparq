@@ -44,6 +44,24 @@ the plan artifact. Algorithm names are canonical, without aliases.
 `fit` prints the min/mean/max held-out savings against input order; they are
 stored in the plan as `validation`. See [cloud storage](cloud-storage.md).
 
+`SOURCE` may be a Delta Lake or Iceberg table (its root or a directory inside
+it): only the current snapshot's files are sampled, and `fit` then prints the
+table, the snapshot, and ready-to-run maintenance commands for the plan. See
+[Delta Lake and Iceberg tables](table-formats.md).
+
+| Option | Purpose |
+| --- | --- |
+| `--iceberg-catalog NAME` | Load `SOURCE` as `namespace.table` from this PyIceberg catalog |
+| `--catalog-property KEY=VALUE` | PyIceberg catalog property, e.g. `uri=https://...` (repeatable) |
+| `--storage-option KEY=VALUE` | delta-rs storage option, or PyIceberg FileIO property for an Iceberg directory (repeatable) |
+| `--spark-table CATALOG.NAMESPACE.TABLE` | Table name used in the printed Spark SQL |
+| `--table-target-file-size SIZE` | File size requested in the printed maintenance |
+
+```bash
+oparq fit s3://bucket/warehouse/events order.json --storage-option AWS_REGION=eu-west-1
+oparq fit db.events order.json --iceberg-catalog prod --spark-table prod.db.events
+```
+
 ## Rewrite a file or a partitioned tree
 
 ```bash
@@ -69,11 +87,20 @@ Tree rewrites (a directory to a directory) also accept:
 | `--shard INDEX/COUNT` | all files | Disjoint path-hash split for several machines |
 | `--checkpoint PATH` | `DESTINATION/_oparq/checkpoint` | Where per-file resume markers go |
 | `--no-checkpoint` | off | Write no markers and resume nothing |
-| `--progress` | off | One line per finished file on stderr |
+| `--progress` | off | One line per finished file (or partition) on stderr |
+| `--scope file\|partition` | `file` | `partition` sorts across each leaf directory's files into a new tree |
+| `--target-file-size SIZE` | `512MiB` | Approximate output file size for `--scope partition` |
+| `--max-file-size SIZE` | 1.25 × target | Size cap for `--scope partition` output files |
 
 Rerunning the same command resumes: files with a matching marker are counted
 as `resumed=` and not read again. These options are rejected for single-file
 and consolidating rewrites.
+
+`rewrite`, `plan` and `benchmark` refuse files of a Delta Lake, Iceberg or
+Hudi table, at, above or below the source (and, for `rewrite`, the
+destination). `rewrite --ignore-table-metadata` treats them as plain Parquet;
+replacing a table's files breaks the table, so apply plans with its own
+maintenance instead ([Delta Lake and Iceberg tables](table-formats.md)).
 
 Writer changes include `--compression CODEC`,
 `--compression-level INTEGER|default|preserve`, and `--row-group-size ROWS`.

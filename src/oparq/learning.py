@@ -138,34 +138,67 @@ def _sample(inventory: Any, indices: list[int], footers: dict[str, Any], sample_
         path = inventory.files[file_index]
         # A per-file generator keeps each window independent of the others.
         rng = random.Random(f"{seed}:{inventory.relative_path(path)}")
-        tables.append(_read_window(path, inventory.filesystem, footers[path],
-                                   share + (position < extra), method, rng))
+        tables.append(_window(inventory, path, footers[path], share + (position < extra),
+                              method, rng))
+    if inventory.table is not None:
+        # A table's schema evolves: older files can lack newer columns or use
+        # narrower types. Unify them as the table's readers would.
+        return pa.concat_tables(tables, promote_options="permissive")
     schema = tables[0].schema
     if any(not table.schema.equals(schema, check_metadata=False) for table in tables):
         raise ValueError("training files have different physical schemas; fit one plan per schema")
     return pa.concat_tables(tables)
 
 
+def _window(inventory: Any, path: str, footer: Any, rows: int, method: str,
+            rng: random.Random) -> pa.Table:
+    window = _read_window(path, inventory.filesystem, footer, rows, method, rng)
+    return window if inventory.table is None else inventory.table.logical(window)
+
+
+def _conform(window: pa.Table, schema: pa.Schema) -> pa.Table | None:
+    """Fit an evolved table file's rows to the training schema, if possible."""
+
+    try:
+        unified = pa.concat_tables([schema.empty_table(), window], promote_options="permissive")
+        return unified.select(schema.names).cast(schema)
+    except (pa.ArrowInvalid, pa.ArrowTypeError, pa.ArrowNotImplementedError, KeyError):
+        return None
+
+
+def _source_inventory(source: Any, filesystem: fs.FileSystem | None,
+                      storage_options: dict[str, str] | None) -> Any:
+    """A table's live files (Delta Lake, Iceberg), else a listing of plain Parquet."""
+
+    from .storage import inventory_parquet
+    from .tables import table_inventory
+
+    inventory = table_inventory(source, filesystem=filesystem, storage_options=storage_options)
+    return inventory if inventory is not None else inventory_parquet(source, filesystem)
+
+
 def sample_dataset(
-    source: str | Path,
+    source: Any,
     *, filesystem: fs.FileSystem | None = None,
     sample_rows: int = 250_000,
     sample_files: int = 32,
     sample_method: str = "row_groups",
     seed: int = 0,
+    storage_options: dict[str, str] | None = None,
 ) -> pa.Table:
     """Read bounded rows from deterministic files spread across a source tree.
 
     ``sample_files`` files are chosen evenly across the sorted inventory and
     contribute equal consecutive-row windows; see ``sample_method``. The same
-    inputs and ``seed`` always give the same sample.
+    inputs and ``seed`` always give the same sample. ``source`` may also be a
+    Delta Lake or Iceberg table, as in ``fit_dataset``.
     """
 
-    from .storage import inventory_parquet, read_footers, spread_indices
+    from .storage import read_footers, spread_indices
 
     if sample_rows <= 0 or sample_files <= 0:
         raise ValueError("sample_rows and sample_files must be positive")
-    inventory = inventory_parquet(source, filesystem)
+    inventory = _source_inventory(source, filesystem, storage_options)
     indices = spread_indices(len(inventory.files), min(sample_files, sample_rows))
     paths = [inventory.files[index] for index in indices]
     footers = dict(zip(paths, read_footers(inventory.filesystem, paths)))
@@ -202,7 +235,7 @@ def validate_plan(
 
 
 def fit_dataset(
-    source: str | Path,
+    source: Any,
     *, filesystem: fs.FileSystem | None = None,
     sample_rows: int = 250_000,
     sample_files: int = 32,
@@ -214,6 +247,7 @@ def fit_dataset(
     compression: Any = "preserve",
     compression_level: Any = "preserve",
     compression_manifest: dict[str, Any] | None = None,
+    storage_options: dict[str, str] | None = None,
     **options: Any,
 ) -> RewritePlan:
     """Learn a reusable plan from local/cloud files with explicit codec provenance.
@@ -228,10 +262,22 @@ def fit_dataset(
     input order and in plan order; per-file savings are stored in
     ``RewritePlan.validation``. No held-out files remain when the inventory
     is not larger than ``sample_files``.
+
+    ``source`` may be a Delta Lake or Iceberg table: its root (or a directory
+    inside it, such as one partition) as a path or URI, a
+    ``deltalake.DeltaTable``, a PyIceberg table, or an ``oparq.tables``
+    ``TableSource``. Only the files of the table's current snapshot are read,
+    columns take the table's current names, and the plan records the table
+    in ``RewritePlan.table``. Identity partition columns are never chosen as
+    keys (they are constant within a partition). An unknown compression level
+    falls back to the codec default, since a table's own writer will encode
+    the result. ``storage_options`` go to delta-rs (or PyIceberg's FileIO
+    when an Iceberg table is opened from its directory). Apply the plan with
+    ``oparq.tables`` and the table's maintenance; see docs/table-formats.md.
     """
 
     from .storage import (
-        ParquetInventory, inspect_compression, inventory_parquet, read_footers,
+        ParquetInventory, comparison_compression, inspect_compression, read_footers,
         resolve_compression, spread_indices,
     )
 
@@ -241,7 +287,8 @@ def fit_dataset(
         raise ValueError("footer_files must be positive, or None for every file")
     if validation_files < 0 or validation_rows <= 0:
         raise ValueError("validation_files must be non-negative and validation_rows positive")
-    inventory = inventory_parquet(source, filesystem)
+    inventory = _source_inventory(source, filesystem, storage_options)
+    table_source = inventory.table
     total = len(inventory.files)
     training = spread_indices(total, min(sample_files, sample_rows))
     used = set(training)
@@ -253,20 +300,38 @@ def fit_dataset(
     checked = sorted({inventory.files[index] for index in inspected | used})
     subset = ParquetInventory(inventory.filesystem, inventory.root, tuple(checked),
                               inventory.is_directory, inventory.infos)
-    settings = resolve_compression(
-        inspect_compression(subset, manifest=compression_manifest, footers=footers),
-        compression=compression, compression_level=compression_level,
-    )
+    if table_source is not None and compression_manifest is None:
+        compression_manifest = table_source.compression_manifest()
+    profile = inspect_compression(subset, manifest=compression_manifest, footers=footers)
+    note = None
+    if table_source is None:
+        settings = resolve_compression(profile, compression=compression,
+                                       compression_level=compression_level)
+    else:
+        settings, note = comparison_compression(profile, compression=compression,
+                                                compression_level=compression_level)
     table = _sample(inventory, training, footers, sample_rows, sample_method, seed)
+    if table_source is not None:
+        prefix = set(options.get("prefix") or ())
+        constant = [name for name in table_source.partition_columns
+                    if name in table.column_names and name not in prefix]
+        if constant:
+            options["exclude"] = sorted({*(options.get("exclude") or ()), *constant})
     plan = fit(table, **settings.writer_options(), **options)
+    if table_source is not None:
+        plan = replace(plan, table={**table_source.describe(inventory.files),
+                                    "compression_note": note})
     if not held_out:
         return plan
     windows = []
     for index in held_out:
         path = inventory.files[index]
         rng = random.Random(f"{seed}:validate:{inventory.relative_path(path)}")
-        window = _read_window(path, inventory.filesystem, footers[path], validation_rows,
-                              sample_method, rng)
+        window = _window(inventory, path, footers[path], validation_rows, sample_method, rng)
+        if table_source is not None:
+            window = _conform(window, table.schema)
+            if window is None:
+                continue
         windows.append((inventory.relative_path(path), window))
     return replace(plan, validation=validate_plan(
         windows, plan, row_group_size=options.get("row_group_size")))

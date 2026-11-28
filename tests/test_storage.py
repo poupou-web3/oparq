@@ -11,6 +11,7 @@ import pyarrow.parquet as pq
 
 from oparq.storage import (
     COMPRESSION_METADATA_KEY,
+    TableFormatError,
     compression_metadata,
     copy_file,
     effective_compression_level,
@@ -85,10 +86,16 @@ class StorageTests(StorageFixture):
 
     def test_inventory_skips_hidden_and_underscore_paths_like_arrow(self):
         for path in ("bucket/day=1/part.parquet", "bucket/_temporary/0/part.parquet",
-                     "bucket/_delta_log/00000000000000000010.checkpoint.parquet",
                      "bucket/day=1/.part.parquet.oparq-candidate-1.parquet"):
             self.write(path)
         self.assertEqual(inventory_parquet("s3://bucket", self.filesystem).files,
+                         ("bucket/day=1/part.parquet",))
+        # A transaction log makes the tree a table, whose metadata lists live files.
+        self.write("bucket/_delta_log/00000000000000000010.checkpoint.parquet")
+        with self.assertRaises(TableFormatError):
+            inventory_parquet("s3://bucket", self.filesystem)
+        self.assertEqual(inventory_parquet("s3://bucket", self.filesystem,
+                                           ignore_table_metadata=True).files,
                          ("bucket/day=1/part.parquet",))
         self.write("_staging/part.parquet")
         self.assertEqual(inventory_parquet("_staging", self.filesystem).files,

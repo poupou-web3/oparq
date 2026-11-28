@@ -15,8 +15,8 @@ import oparq
 
 ROOT = Path(__file__).resolve().parents[1]
 # Plain Markdown read on GitHub; there is no generated documentation site.
-PAGES = ("quickstart.md", "cloud-storage.md", "compression.md", "algorithms.md",
-         "api.md", "cli.md", "benchmarks.md")
+PAGES = ("quickstart.md", "cloud-storage.md", "table-formats.md", "compression.md",
+         "algorithms.md", "api.md", "cli.md", "benchmarks.md")
 MAINTAINED = ("README.md", "CONTRIBUTING.md", "CHANGELOG.md", "benchmarks/README.md",
               *("docs/" + name for name in PAGES))
 LINK = re.compile(r"\[[^\]]*\]\(([^\s)]+)(?:\s+\"[^\"]*\")?\)")

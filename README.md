@@ -17,6 +17,8 @@ published on [PyPI](https://pypi.org/project/oparq/).
 ```bash
 pip install oparq
 pip install "oparq[duckdb]"  # optional larger-than-memory DuckDB sorting
+pip install "oparq[delta]"   # optional Delta Lake tables (delta-rs)
+pip install "oparq[iceberg]" # optional Apache Iceberg tables (PyIceberg)
 ```
 
 ## Write an Arrow table
@@ -71,12 +73,36 @@ print(result.rewritten_files, result.copied_files, result.resumed_files)
 
 The saved plan skips future profiling and algorithm selection. Rewrites retain
 Parquet relative paths, Hive partition directories, and file boundaries,
-sorting within each physical file. They do not coalesce partitions, copy
-arbitrary sidecars, or provide a bucket-wide transaction. Files are rewritten
+sorting within each physical file; `scope="partition"` instead sorts across
+each directory's files and writes fewer files of a target size into a new
+tree. Rewrites do not copy arbitrary sidecars or provide a bucket-wide
+transaction. Files are rewritten
 concurrently within a memory budget, shards split a bucket across machines
 without overlap, and a rerun resumes from per-file checkpoint markers;
 `engine="duckdb"` (optional extra) bounds memory per file by spilling.
 Prefix keys must be physical columns; virtual Hive columns are not injected.
+
+## Delta Lake and Iceberg tables
+
+A table's metadata, not its directory, lists its live files, so oparq learns
+from the current snapshot and the table's own maintenance applies the plan:
+
+```python
+import oparq
+from oparq import tables
+from pyiceberg.catalog import load_catalog
+
+plan = oparq.fit_dataset("s3://bucket/warehouse/delta_events")   # Delta: sorted rewrite,
+tables.rewrite_delta("s3://bucket/warehouse/delta_events", plan) # committed like OPTIMIZE
+
+table = load_catalog("prod").load_table("db.events")            # Iceberg: Spark procedure
+plan = oparq.fit_dataset(table)
+spark.sql(tables.iceberg_rewrite_sql(plan, "prod.db.events"))
+```
+
+File rewrites refuse table directories. See
+[Delta Lake and Iceberg tables](https://github.com/poupou-web3/oparq/blob/main/docs/table-formats.md)
+and the [full example](https://github.com/poupou-web3/oparq/blob/main/examples/table_maintenance.py).
 
 ## Defaults that protect your data
 
@@ -129,6 +155,7 @@ Only the inputs whose terms allow republication (`ontime`, `trips`, `lineorder`,
 
 - [Installation and quickstart](https://github.com/poupou-web3/oparq/blob/main/docs/quickstart.md)
 - [S3 and GCS bucket rewrites](https://github.com/poupou-web3/oparq/blob/main/docs/cloud-storage.md)
+- [Delta Lake and Iceberg tables](https://github.com/poupou-web3/oparq/blob/main/docs/table-formats.md)
 - [Compression settings and source provenance](https://github.com/poupou-web3/oparq/blob/main/docs/compression.md)
 - [Sorting algorithms](https://github.com/poupou-web3/oparq/blob/main/docs/algorithms.md)
 - [Python API](https://github.com/poupou-web3/oparq/blob/main/docs/api.md) and

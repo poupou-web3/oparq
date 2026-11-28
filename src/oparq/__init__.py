@@ -12,10 +12,12 @@ from .models import (
     SortPlan,
     RewritePlan,
     DatasetRewriteResult,
+    PartitionResult,
     WriteResult,
 )
 from .planning import ALGORITHMS, plan_sort
 from .profile import profile_table
+from .storage import TableFormatError
 
 __all__ = [
     "ALGORITHMS",
@@ -25,6 +27,8 @@ __all__ = [
     "SortPlan",
     "RewritePlan",
     "DatasetRewriteResult",
+    "PartitionResult",
+    "TableFormatError",
     "WriteResult",
     "apply_plan",
     "benchmark",
