@@ -99,8 +99,52 @@ and consolidating rewrites.
 `rewrite`, `plan` and `benchmark` refuse files of a Delta Lake, Iceberg or
 Hudi table, at, above or below the source (and, for `rewrite`, the
 destination). `rewrite --ignore-table-metadata` treats them as plain Parquet;
-replacing a table's files breaks the table, so apply plans with its own
-maintenance instead ([Delta Lake and Iceberg tables](table-formats.md)).
+replacing a table's files breaks the table, so apply plans with `rewrite-table`
+or the table's own maintenance instead ([Delta Lake and Iceberg tables](table-formats.md)).
+
+## Rewrite a Delta Lake or Iceberg table
+
+```bash
+# Delta Lake (in-place atomic commit, like OPTIMIZE)
+oparq rewrite-table s3://bucket/warehouse/events --plan order.json \
+  --storage-option AWS_REGION=eu-west-1 --sort-backend duckdb --workers 4
+
+# Apache Iceberg (atomic replace snapshot via PyIceberg catalog)
+oparq rewrite-table db.events --plan order.json \
+  --iceberg-catalog prod --catalog-property uri=https://catalog.example.com \
+  --target-file-size 512MiB --update-sort-order
+
+# Apache Iceberg metadata-only sort order update (no file rewrite)
+oparq rewrite-table db.events --plan order.json \
+  --iceberg-catalog prod --sort-order-only
+```
+
+`rewrite-table` executes a saved `--plan` against a Delta Lake table
+(`tables.rewrite_delta`) or a catalog-backed Iceberg table
+(`tables.rewrite_iceberg` or, with `--sort-order-only`,
+`tables.apply_iceberg_sort_order`). Rerunning skips partitions oparq already
+wrote with the same keys unless `--force` is passed.
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `--plan PATH` | required | Saved `RewritePlan` JSON from `oparq fit` |
+| `--iceberg-catalog NAME` | none | Load `SOURCE` as `namespace.table` from this PyIceberg catalog |
+| `--catalog-property KEY=VALUE` | none | PyIceberg catalog property (repeatable; requires `--iceberg-catalog`) |
+| `--storage-option KEY=VALUE` | none | delta-rs storage option (repeatable; Delta tables only) |
+| `--update-sort-order` | off | Also update the Iceberg table's default sort order metadata |
+| `--sort-order-only` | off | Update Iceberg sort order metadata only without rewriting files |
+| `--partitions SPEC` | all | Partition filter as `KEY=VALUE[,KEY=VALUE...]` or JSON object/list (repeatable) |
+| `--target-file-size SIZE` | `512MiB` | Approximate output file size |
+| `--sort-backend arrow\|duckdb` | `arrow` | In-memory Arrow or spilling DuckDB sorting |
+| `--workers N` | `1` | Partitions rewritten concurrently; `0` is one per CPU |
+| `--force` | off | Rewrite partitions even if oparq already wrote them with this plan |
+| `--compression CODEC` / `--compression-level N` | plan/table | Override output codec or compression level |
+| `--row-group-size ROWS` | writer default | Rows per output Parquet row group |
+| `--memory-limit SIZE` / `--temp-directory PATH` / `--max-temp-directory-size SIZE` / `--duckdb-threads N` | `6GB` / none / `18GB` / `4` | DuckDB execution controls when `--sort-backend duckdb` |
+| `--max-attempts N` | `5` | Optimistic-commit retry attempts per partition |
+
+Hudi tables do not support in-place Python rewrites; use `oparq fit` to print
+Hudi's `run_clustering` SQL and writer properties.
 
 Writer changes include `--compression CODEC`,
 `--compression-level INTEGER|default|preserve`, and `--row-group-size ROWS`.

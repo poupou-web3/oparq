@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import posixpath
 from collections.abc import Sequence
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .benchmark import benchmark
 from .io import read_parquet, rewrite
@@ -23,6 +26,49 @@ def _nonnegative_int(value: str) -> int:
     if number < 0:
         raise argparse.ArgumentTypeError("must be non-negative")
     return number
+
+
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be positive")
+    return number
+
+
+def _partitions(values: Sequence[str]) -> list[dict[str, object]] | None:
+    if not values:
+        return None
+    selections: list[dict[str, object]] = []
+    for raw in values:
+        text = raw.strip()
+        if not text:
+            raise ValueError("--partitions value must not be empty")
+        if text[0] in "[{":
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError as error:
+                raise ValueError(f"--partitions invalid JSON: {error}") from error
+            items = parsed if isinstance(parsed, list) else [parsed]
+            if not items or not all(
+                isinstance(item, dict) and item and all(isinstance(k, str) and k for k in item)
+                for item in items
+            ):
+                raise ValueError(
+                    "--partitions JSON must be a non-empty object or list of non-empty objects"
+                )
+            selections.extend(items)
+        else:
+            entry: dict[str, object] = {}
+            for pair in text.split(","):
+                key, separator, item = pair.partition("=")
+                key = key.strip()
+                if not separator or not key:
+                    raise ValueError(
+                        f"--partitions expects KEY=VALUE[,KEY=VALUE...] or JSON, got {raw!r}"
+                    )
+                entry[key] = item
+            selections.append(entry)
+    return selections
 
 
 def _bytes(size: int) -> str:
@@ -312,6 +358,98 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _common(rewrite_parser)
 
+    rewrite_table = subparsers.add_parser(
+        "rewrite-table", allow_abbrev=False,
+        help="rewrite a Delta Lake or Iceberg table in place using a saved plan",
+    )
+    rewrite_table.add_argument(
+        "source",
+        help="Delta Lake table path/URI, or Iceberg namespace.table with --iceberg-catalog",
+    )
+    rewrite_table.add_argument(
+        "--plan", required=True, metavar="PATH",
+        help="saved RewritePlan JSON from `oparq fit`",
+    )
+    table_target = rewrite_table.add_argument_group(
+        "table connection", "Delta Lake storage options or PyIceberg catalog settings",
+    )
+    table_target.add_argument(
+        "--iceberg-catalog", metavar="NAME",
+        help="load SOURCE as a table identifier (namespace.table) from this PyIceberg catalog",
+    )
+    table_target.add_argument(
+        "--catalog-property", action="append", default=[], metavar="KEY=VALUE",
+        help="PyIceberg catalog property, e.g. uri=https://... (repeatable)",
+    )
+    table_target.add_argument(
+        "--storage-option", action="append", default=[], metavar="KEY=VALUE",
+        help="delta-rs storage option, e.g. AWS_REGION=eu-west-1 (repeatable)",
+    )
+    sort_order_group = table_target.add_mutually_exclusive_group()
+    sort_order_group.add_argument(
+        "--update-sort-order", action="store_true",
+        help="also update the Iceberg table's default sort order metadata after rewriting",
+    )
+    sort_order_group.add_argument(
+        "--sort-order-only", action="store_true",
+        help="only update the Iceberg table's default sort order metadata (no file rewrite)",
+    )
+    table_exec = rewrite_table.add_argument_group(
+        "rewrite execution", "partition selection, target sizing, sorting backend and retries",
+    )
+    table_exec.add_argument(
+        "--partitions", action="append", default=[], metavar="SPEC",
+        help="partition filter as KEY=VALUE[,KEY=VALUE...] or JSON object/list (repeatable)",
+    )
+    table_exec.add_argument(
+        "--target-file-size", default="512MiB", metavar="SIZE",
+        help="approximate output file size (default: 512MiB)",
+    )
+    table_exec.add_argument(
+        "--sort-backend", choices=("arrow", "duckdb"), default="arrow",
+        help="sorting backend: arrow (in-memory, default) or duckdb (spills to disk)",
+    )
+    table_exec.add_argument(
+        "--workers", type=_nonnegative_int, default=1,
+        help="partitions rewritten concurrently: 0 one per CPU (default: 1)",
+    )
+    table_exec.add_argument(
+        "--force", action="store_true",
+        help="rewrite partitions even when oparq already wrote them with this plan's keys",
+    )
+    table_exec.add_argument(
+        "--compression", default=None,
+        help="output codec (defaults to the plan's or table's compression)",
+    )
+    table_exec.add_argument(
+        "--compression-level", type=int, default=None,
+        help="output codec level (defaults to the plan's or table's level)",
+    )
+    table_exec.add_argument(
+        "--row-group-size", type=int, default=None,
+        help="rows per output Parquet row group",
+    )
+    table_exec.add_argument(
+        "--memory-limit", default="6GB",
+        help="DuckDB memory limit when --sort-backend duckdb (default: 6GB)",
+    )
+    table_exec.add_argument(
+        "--temp-directory", default=None,
+        help="DuckDB spill directory when --sort-backend duckdb",
+    )
+    table_exec.add_argument(
+        "--max-temp-directory-size", default="18GB",
+        help="DuckDB spill size cap when --sort-backend duckdb (default: 18GB)",
+    )
+    table_exec.add_argument(
+        "--duckdb-threads", type=_positive_int, default=4,
+        help="DuckDB worker threads when --sort-backend duckdb (default: 4)",
+    )
+    table_exec.add_argument(
+        "--max-attempts", type=_positive_int, default=5,
+        help="optimistic-commit retry attempts per partition (default: 5)",
+    )
+
     bench = subparsers.add_parser(
         "benchmark", help="controlled same-writer algorithm comparison"
     )
@@ -366,16 +504,175 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = parser.parse_args(argv)
     try:
         _run(parser, args)
-    except (OSError, ValueError, TypeError, ImportError) as error:
-        # Missing files, refused overwrites, unknown source levels and lossy
-        # engine conversions are user-actionable: report them without a traceback.
+    except (OSError, ValueError, TypeError, ImportError, RuntimeError) as error:
+        # Missing files, refused overwrites, unknown source levels, concurrent
+        # table conflicts and lossy engine conversions are user-actionable:
+        # report them without a traceback.
         parser.exit(1, f"{parser.prog}: error: {error}\n")
+
+
+def _print_table_rewrite_summary(
+    label: str, partitions: Sequence[object], before: int, after: int,
+    *, version_label: str, version: int | None,
+) -> None:
+    rewritten = sum(1 for item in partitions if not item.skipped)
+    skipped = sum(1 for item in partitions if item.skipped)
+    removed = sum(item.files_removed for item in partitions)
+    added = sum(item.files_added for item in partitions)
+    print(f"table: {label}")
+    print(
+        f"partitions: {len(partitions)}; rewritten={rewritten} skipped={skipped}; "
+        f"files: {removed} -> {added}"
+    )
+    if before:
+        print(f"bytes: {_bytes(before)} -> {_bytes(after)} ({after / before - 1:+.1%})")
+    if version is not None:
+        print(f"{version_label}: {version}")
+
+
+def _run_rewrite_table(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    from .tables import (
+        _require,
+        apply_iceberg_sort_order,
+        iceberg_sort_order,
+        rewrite_delta,
+        rewrite_iceberg,
+    )
+
+    if args.catalog_property and not args.iceberg_catalog:
+        parser.error("--catalog-property requires --iceberg-catalog")
+    if args.storage_option and args.iceberg_catalog:
+        parser.error(
+            "--storage-option is for Delta tables; pass PyIceberg FileIO properties "
+            "with --catalog-property"
+        )
+    if (args.sort_order_only or args.update_sort_order) and not args.iceberg_catalog:
+        flag = "--sort-order-only" if args.sort_order_only else "--update-sort-order"
+        parser.error(f"{flag} requires --iceberg-catalog")
+    if args.sort_order_only and args.partitions:
+        parser.error("--partitions cannot be used with --sort-order-only")
+
+    plan = RewritePlan.load(args.plan)
+    partitions = _partitions(args.partitions)
+    storage_options = _pairs(args.storage_option, "--storage-option")
+    workers = args.workers or (os.cpu_count() or 1)
+
+    if args.iceberg_catalog:
+        catalog = _require("pyiceberg.catalog", "iceberg").load_catalog(
+            args.iceberg_catalog,
+            **_pairs(args.catalog_property, "--catalog-property"),
+        )
+        table = catalog.load_table(args.source)
+        if args.sort_order_only:
+            apply_iceberg_sort_order(table, plan)
+            print(f"table: Iceberg {args.source}")
+            print(f"sort order: {iceberg_sort_order(plan)}")
+            return
+        result = rewrite_iceberg(
+            table,
+            plan,
+            partitions=partitions,
+            target_file_size=args.target_file_size,
+            compression=args.compression,
+            compression_level=args.compression_level,
+            row_group_size=args.row_group_size,
+            sort_backend=args.sort_backend,
+            memory_limit=args.memory_limit,
+            temp_directory=args.temp_directory,
+            max_temp_directory_size=args.max_temp_directory_size,
+            duckdb_threads=args.duckdb_threads,
+            workers=workers,
+            max_attempts=args.max_attempts,
+            force=args.force,
+            update_sort_order=args.update_sort_order,
+        )
+        _print_table_rewrite_summary(
+            f"Iceberg {args.source} ({result.location})",
+            result.partitions,
+            result.bytes_before,
+            result.bytes_after,
+            version_label="snapshot",
+            version=result.snapshot_id,
+        )
+        if args.update_sort_order:
+            print(f"sort order: {iceberg_sort_order(plan)}")
+        return
+
+    scheme = urlsplit(args.source).scheme
+    is_remote = bool(scheme and scheme != "file" and len(scheme) > 1)
+    if not (is_remote and storage_options):
+        import pyarrow.fs as fs
+        from .storage import find_table, resolve_location
+
+        location = resolve_location(args.source)
+        info = location.filesystem.get_file_info(location.path)
+        if info.type == fs.FileType.NotFound:
+            raise FileNotFoundError(f"source not found: {args.source}")
+        directory = (
+            location.path if info.type == fs.FileType.Directory
+            else posixpath.dirname(location.path)
+        )
+        found = find_table(location.filesystem, directory)
+        if found is None:
+            raise ValueError(
+                f"{args.source!r} is not a Delta Lake or Iceberg table; "
+                "use `oparq rewrite` for plain Parquet"
+            )
+        table_format, root = found
+        if table_format == "iceberg":
+            raise ValueError(
+                "rewriting an Iceberg table requires --iceberg-catalog NAME "
+                "(a directory StaticTable is read-only)"
+            )
+        if table_format == "hudi":
+            raise ValueError(
+                "in-place table rewrites are not supported for Apache Hudi; "
+                "use Hudi's run_clustering (see `oparq fit` output or docs/table-formats.md)"
+            )
+        if table_format != "delta":
+            raise ValueError(f"unsupported table format for rewrite-table: {table_format}")
+        if directory.rstrip("/") != root.rstrip("/"):
+            raise ValueError(
+                f"pass the Delta table root ({root}) and use --partitions to rewrite a subset"
+            )
+
+    result = rewrite_delta(
+        args.source,
+        plan,
+        partitions=partitions,
+        target_file_size=args.target_file_size,
+        compression=args.compression,
+        compression_level=args.compression_level,
+        row_group_size=args.row_group_size,
+        storage_options=storage_options or None,
+        sort_backend=args.sort_backend,
+        memory_limit=args.memory_limit,
+        temp_directory=args.temp_directory,
+        max_temp_directory_size=args.max_temp_directory_size,
+        duckdb_threads=args.duckdb_threads,
+        workers=workers,
+        max_attempts=args.max_attempts,
+        force=args.force,
+    )
+    _print_table_rewrite_summary(
+        f"Delta Lake {result.location}",
+        result.partitions,
+        result.bytes_before,
+        result.bytes_after,
+        version_label="version",
+        version=result.version,
+    )
 
 
 def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     manifest = None
-    if args.compression_manifest:
-        manifest = json.loads(args.compression_manifest.read_text())
+    manifest_path = getattr(args, "compression_manifest", None)
+    if manifest_path:
+        manifest = json.loads(manifest_path.read_text())
+
+    if args.command == "rewrite-table":
+        _run_rewrite_table(parser, args)
+        return
 
     if args.command == "fit":
         options = _plan_options(args)
