@@ -48,6 +48,8 @@ class ParquetInventory:
     is_directory: bool
     # Listing metadata (size, mtime) per file, so callers need no extra HEADs.
     infos: Mapping[str, fs.FileInfo] = field(default_factory=dict, compare=False, repr=False)
+    # The Delta Lake or Iceberg table whose metadata listed these files.
+    table: Any = field(default=None, compare=False, repr=False)
 
     def info(self, path: str) -> fs.FileInfo:
         found = self.infos.get(path)
@@ -156,13 +158,132 @@ def _is_hidden(relative_path: str) -> bool:
     return any(part.startswith((".", "_")) for part in relative_path.split("/"))
 
 
+TABLE_FORMAT_NAMES = {"delta": "Delta Lake", "iceberg": "Apache Iceberg", "hudi": "Apache Hudi"}
+# Directories that hold a table's transaction log, directly under its root.
+_LOG_DIRECTORIES = {"_delta_log": "delta", ".hoodie": "hudi"}
+
+
+class TableFormatError(ValueError):
+    """Parquet files that belong to a Delta Lake, Iceberg or Hudi table.
+
+    Such a table lists its live files in its own metadata. Its directory can
+    also hold files the table has already removed, so listing it reads stale
+    rows, and replacing its files breaks the table.
+    """
+
+    def __init__(self, table_format: str, root: str, source: str | Path | None = None) -> None:
+        self.table_format = table_format
+        self.root = root
+        name = TABLE_FORMAT_NAMES.get(table_format, table_format)
+        article = "an" if name[0] in "AEIOU" else "a"
+        where = f"{source} is part of" if source is not None else "found"
+        hint = ("To learn a plan, fit the table itself (fit reads only its current files), "
+                "then apply the plan with the table's own maintenance; see "
+                "docs/table-formats.md." if table_format in ("delta", "iceberg") else
+                f"Read or rewrite it with {name}'s own tools.")
+        super().__init__(
+            f"{where} {article} {name} table at {root or '/'}. The table's metadata, not the "
+            f"directory listing, decides which files hold current rows, and replacing its "
+            f"files would break the table. {hint} Pass ignore_table_metadata=True (CLI: "
+            f"--ignore-table-metadata) only if these files are plain Parquet."
+        )
+
+
+def _iceberg_metadata_directory(filesystem: fs.FileSystem, directory: str) -> bool:
+    hint = filesystem.get_file_info(posixpath.join(directory, "version-hint.text"))
+    if hint.type == fs.FileType.File:
+        return True
+    return any(item.path.endswith(".metadata.json")
+               for item in filesystem.get_file_info(fs.FileSelector(directory)))
+
+
+def table_format_at(filesystem: fs.FileSystem, root: str) -> str | None:
+    """Format of a table whose metadata lives directly under ``root``, if any.
+
+    Delta Lake keeps ``_delta_log/``, Hudi ``.hoodie/``, and Iceberg
+    ``metadata/`` with ``*.metadata.json`` files.
+    """
+
+    names = (*_LOG_DIRECTORIES, "metadata")
+    infos = filesystem.get_file_info([posixpath.join(root, name) for name in names])
+    for name, info in zip(names, infos):
+        if info.type != fs.FileType.Directory:
+            continue
+        if name in _LOG_DIRECTORIES:
+            return _LOG_DIRECTORIES[name]
+        if _iceberg_metadata_directory(filesystem, info.path):
+            return "iceberg"
+    return None
+
+
+def _parent(path: str) -> str | None:
+    stripped = path.rstrip("/")
+    parent = posixpath.dirname(stripped)
+    return parent if parent and parent != stripped else None
+
+
+def find_table(
+    filesystem: fs.FileSystem, directory: str,
+    *, listing: Iterable[fs.FileInfo] | None = None,
+) -> tuple[str, str] | None:
+    """``(format, root)`` of a table at, above, or (from ``listing``) below ``directory``.
+
+    ``listing`` is a recursive listing of ``directory`` that includes hidden
+    entries; it replaces the request for ``directory`` itself and also finds
+    tables nested below it. Each ancestor costs one batch of metadata requests.
+    """
+
+    current: str | None = directory
+    if listing is not None:
+        for item in listing:
+            parts = posixpath.relpath(item.path, directory or ".").split("/")
+            for index, part in enumerate(parts[:-1]):
+                if part in _LOG_DIRECTORIES:
+                    return _LOG_DIRECTORIES[part], posixpath.join(directory, *parts[:index])
+            if (len(parts) >= 2 and parts[-2] == "metadata"
+                    and parts[-1].endswith((".metadata.json", "version-hint.text"))):
+                return "iceberg", posixpath.join(directory, *parts[:-2])
+        current = _parent(directory)
+    while current is not None:
+        found = table_format_at(filesystem, current)
+        if found is not None:
+            return found, current
+        current = _parent(current)
+    return None
+
+
+def check_destination(
+    destination: str | Path, filesystem: fs.FileSystem | None = None,
+    *, listing: Iterable[fs.FileInfo] | None = None,
+) -> None:
+    """Refuse an output path inside (or a tree containing) a table directory.
+
+    Files written there would be invisible to the table's readers and deleted
+    by its orphan-file cleanup. ``listing`` is a recursive listing of an
+    existing destination directory.
+    """
+
+    location = resolve_location(destination, filesystem)
+    directory = location.path if listing is not None else posixpath.dirname(location.path)
+    if not directory and listing is None:
+        return
+    found = find_table(location.filesystem, directory, listing=listing)
+    if found is not None:
+        raise TableFormatError(*found, destination)
+
+
 def inventory_parquet(
     source: str | Path, filesystem: fs.FileSystem | None = None,
+    *, ignore_table_metadata: bool = False,
 ) -> ParquetInventory:
     """List Parquet files, skipping hidden and ``_``-prefixed paths.
 
     Like Arrow and Spark dataset discovery, components such as ``_temporary``,
     ``_delta_log`` or ``.staging`` below the source root are not table data.
+
+    Files of a Delta Lake, Iceberg or Hudi table (at, above or below the
+    source) raise ``TableFormatError`` unless ``ignore_table_metadata``:
+    their table's metadata, not the listing, decides which files are live.
     """
 
     location = resolve_location(source, filesystem)
@@ -170,10 +291,19 @@ def inventory_parquet(
     if info.type == fs.FileType.File:
         infos = {info.path: info}
         is_directory = False
+        if not ignore_table_metadata:
+            parent = posixpath.dirname(location.path)
+            found = find_table(location.filesystem, parent) if parent else None
+            if found is not None:
+                raise TableFormatError(*found, source)
     elif info.type == fs.FileType.Directory:
         selected = location.filesystem.get_file_info(
             fs.FileSelector(location.path, recursive=True)
         )
+        if not ignore_table_metadata:
+            found = find_table(location.filesystem, location.path, listing=selected)
+            if found is not None:
+                raise TableFormatError(*found, source)
         infos = {
             item.path: item for item in selected
             if item.type == fs.FileType.File and item.path.lower().endswith(".parquet")
@@ -217,6 +347,7 @@ def spread_indices(total: int, count: int) -> list[int]:
 def read_parquet_source(
     source: str | Path | ParquetInventory,
     filesystem: fs.FileSystem | None = None,
+    *, ignore_table_metadata: bool = False,
     **scanner_options: Any,
 ) -> pa.Table:
     """Read source rows directly through Arrow's filesystem interface.
@@ -228,7 +359,7 @@ def read_parquet_source(
     """
 
     inventory = source if isinstance(source, ParquetInventory) else inventory_parquet(
-        source, filesystem
+        source, filesystem, ignore_table_metadata=ignore_table_metadata
     )
     files = list(inventory.files)
     if len(files) > 1:
@@ -511,6 +642,37 @@ def resolve_compression(
         provenance += "; explicit level"
     writer_level = effective_compression_level(writer_codec, writer_level)
     return CompressionSettings(writer_codec, writer_level, provenance)
+
+
+def comparison_compression(
+    source: SourceCompression,
+    *, compression: str | Mapping[str, str] | None = "preserve",
+    compression_level: int | Mapping[str, int | None] | None | str = "preserve",
+) -> tuple[CompressionSettings, str | None]:
+    """Writer settings for read-only order comparisons; never refuse a source.
+
+    Every compared order is encoded with the returned settings, so savings
+    stay controlled. Only ``preserve`` placeholders are replaced: an unknown
+    level by the codec default, then mixed or missing source codecs by ZSTD.
+    Explicit values are never overridden. The note says what was replaced.
+    """
+
+    default_level = None if compression_level == "preserve" else compression_level
+    attempts = (
+        (compression, compression_level, None),
+        (compression, default_level, "source compression level unknown; every compared "
+                                     "order uses the codec default level"),
+        ("zstd" if compression == "preserve" else compression, default_level,
+         "source codecs differ or are unknown; every compared order uses ZSTD "
+         "at its default level"),
+    )
+    error: ValueError | None = None
+    for codec, level, note in attempts:
+        try:
+            return resolve_compression(source, compression=codec, compression_level=level), note
+        except ValueError as failure:
+            error = error or failure
+    raise error
 
 
 # Parquet's common default (parquet-mr, Spark). Arrow folds each filter down

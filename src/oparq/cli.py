@@ -155,29 +155,44 @@ def _comparison_settings(
     source codecs by ZSTD. Explicit values are never overridden.
     """
 
-    from .storage import inspect_compression, resolve_compression
+    from .storage import comparison_compression, inspect_compression
 
     if compression != "preserve" and level != "preserve":
         return {"compression": compression, "compression_level": level}, None
-    profile = inspect_compression(source, manifest=manifest)
-    default_level = None if level == "preserve" else level
-    attempts = (
-        (compression, level, None),
-        (compression, default_level, "source compression level unknown; every compared "
-                                     "order uses the codec default level"),
-        ("zstd" if compression == "preserve" else compression, default_level,
-         "source codecs differ or are unknown; every compared order uses ZSTD "
-         "at its default level"),
-    )
-    error: ValueError | None = None
-    for codec, codec_level, note in attempts:
-        try:
-            settings = resolve_compression(profile, compression=codec, compression_level=codec_level)
-        except ValueError as failure:
-            error = error or failure
-            continue
-        return settings.writer_options(), note
-    raise error
+    settings, note = comparison_compression(inspect_compression(source, manifest=manifest),
+                                            compression=compression, compression_level=level)
+    return settings.writer_options(), note
+
+
+def _pairs(values: Sequence[str], flag: str) -> dict[str, str]:
+    pairs = {}
+    for value in values:
+        key, separator, item = value.partition("=")
+        if not separator or not key:
+            raise ValueError(f"{flag} expects KEY=VALUE, got {value!r}")
+        pairs[key] = item
+    return pairs
+
+
+def _print_table_commands(plan: RewritePlan, spark_table: str | None,
+                          target_file_size: str | None) -> None:
+    from .tables import table_commands
+
+    info = plan.table
+    name = {"delta": "Delta Lake", "iceberg": "Iceberg"}[info["format"]]
+    version = "version" if info["format"] == "delta" else "snapshot"
+    print(f"table: {name} {info.get('identifier') or info['location']} "
+          f"({version} {info['snapshot']}, {info['files']} live files, {_bytes(info['bytes'])})")
+    if info.get("compression_note"):
+        print(f"note: {info['compression_note']}")
+    try:
+        commands = table_commands(plan, table=spark_table, target_file_size=target_file_size)
+    except ValueError as error:
+        print(f"table maintenance: {error}")
+        return
+    print("apply with the table's own maintenance (see docs/table-formats.md):")
+    for label, command in commands.items():
+        print(f"\n# {label}\n{command}")
 
 
 def _print_progress(result: object, completed: int, total: int) -> None:
@@ -228,6 +243,20 @@ def build_parser() -> argparse.ArgumentParser:
     learn.add_argument("--validation-rows", type=int, default=100_000,
                        help="rows per held-out window (default: 100000)")
     learn.add_argument("--overwrite", action="store_true")
+    table = learn.add_argument_group(
+        "tables", "Delta Lake and Iceberg sources: only the current snapshot's files are read")
+    table.add_argument("--iceberg-catalog", metavar="NAME",
+                       help="load SOURCE as a table identifier (namespace.table) from this "
+                            "PyIceberg catalog (configured in .pyiceberg.yaml or environment)")
+    table.add_argument("--catalog-property", action="append", default=[], metavar="KEY=VALUE",
+                       help="PyIceberg catalog property, e.g. uri=https://... (repeatable)")
+    table.add_argument("--storage-option", action="append", default=[], metavar="KEY=VALUE",
+                       help="delta-rs storage option (or PyIceberg FileIO property for an "
+                            "Iceberg directory), e.g. AWS_REGION=eu-west-1 (repeatable)")
+    table.add_argument("--spark-table", metavar="CATALOG.NAMESPACE.TABLE",
+                       help="table name used in the printed Spark SQL")
+    table.add_argument("--table-target-file-size", metavar="SIZE",
+                       help="file size requested in the printed table maintenance")
     _common(learn, select_algorithm=False)
     _compression_options(learn)
 
@@ -244,6 +273,9 @@ def build_parser() -> argparse.ArgumentParser:
     rewrite_parser.add_argument("--temp-directory")
     rewrite_parser.add_argument("--row-group-size", type=int)
     rewrite_parser.add_argument("--overwrite", action="store_true")
+    rewrite_parser.add_argument("--ignore-table-metadata", action="store_true",
+                                help="treat files of a Delta Lake, Iceberg or Hudi table as plain "
+                                     "Parquet (replacing them breaks the table)")
     tree = rewrite_parser.add_argument_group(
         "tree rewrites", "parallelism, sharding and resume for directory-to-directory rewrites")
     tree.add_argument("--workers", type=_nonnegative_int, default=1,
@@ -351,8 +383,18 @@ def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         rows = options.pop("sample_rows")
         if rows is None:
             parser.error("fit requires a bounded positive --sample-rows")
+        source: object = args.source
+        storage_options = _pairs(args.storage_option, "--storage-option")
+        if args.iceberg_catalog:
+            from .tables import _require
+
+            catalog = _require("pyiceberg.catalog", "iceberg").load_catalog(args.iceberg_catalog,
+                                   **_pairs(args.catalog_property, "--catalog-property"))
+            source = catalog.load_table(args.source)
+        elif args.catalog_property:
+            parser.error("--catalog-property requires --iceberg-catalog")
         result = fit_dataset(
-            args.source, algorithms=args.algorithms, sample_rows=rows,
+            source, algorithms=args.algorithms, sample_rows=rows, storage_options=storage_options,
             sample_files=args.sample_files, sample_method=args.sample_method, seed=args.seed,
             footer_files=args.footer_files or None, validation_files=args.validation_files,
             validation_rows=args.validation_rows, compression=args.compression,
@@ -369,6 +411,8 @@ def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
                   f"/ max {max(savings):+.1%}")
         elif args.validation_files:
             print("held-out windows: none (every file was used for training)")
+        if result.table:
+            _print_table_commands(result, args.spark_table, args.table_target_file_size)
         return
 
     if args.command == "plan":
@@ -421,6 +465,8 @@ def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
             options["target_file_size"] = args.target_file_size
         if args.max_file_size:
             options["max_file_size"] = args.max_file_size
+        if args.ignore_table_metadata:
+            options["ignore_table_metadata"] = True
         result = rewrite(
             args.source,
             args.destination,

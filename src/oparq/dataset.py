@@ -26,7 +26,8 @@ from .models import DatasetRewriteResult, RewritePlan, SortPlan, WriteResult
 from .compaction import DEFAULT_TARGET_FILE_SIZE, TARGET_TOLERANCE, rewrite_partitions
 from .sorting import unreorderable_columns
 from .storage import (
-    ParquetInventory, compression_metadata, copy_file, hidden_sibling, inspect_compression,
+    ParquetInventory, check_destination, compression_metadata, copy_file, hidden_sibling,
+    inspect_compression,
     inventory_parquet, read_footers, read_parquet_source, resolve_compression,
     resolve_location, source_index_options,
 )
@@ -265,7 +266,8 @@ def rewrite_file(
                      source_index_options([footer], output_group_rows=group_rows).items()
                      if key not in options}
     if engine == "arrow":
-        table = (read_parquet_source(origin.path, origin.filesystem) if prefetched is None
+        table = (read_parquet_source(origin.path, origin.filesystem,
+                                     ignore_table_metadata=True) if prefetched is None
                  else pq.read_table(pa.BufferReader(prefetched)))
         del prefetched
         if observe is not None:
@@ -406,6 +408,7 @@ def rewrite_dataset(
     scope: str = "file",
     target_file_size: int | str | None = None,
     max_file_size: int | str | None = None,
+    ignore_table_metadata: bool = False,
     **options: Any,
 ) -> DatasetRewriteResult:
     """Reuse one plan per input file, retaining every relative partition path.
@@ -436,9 +439,13 @@ def rewrite_dataset(
     workers that decode them (default: ``max(2, workers)`` for remote sources,
     ``0`` for local files), overlapping network transfer with CPU work. Files
     above 16 MiB are fetched as concurrent ranged reads.
+    A source or destination inside a Delta Lake, Iceberg or Hudi table raises
+    ``TableFormatError``: replacing files the table's metadata lists would
+    break it. ``ignore_table_metadata=True`` treats them as plain Parquet.
     """
 
-    inventory = inventory_parquet(source, source_filesystem)
+    inventory = inventory_parquet(source, source_filesystem,
+                                  ignore_table_metadata=ignore_table_metadata)
     target = resolve_location(destination, destination_filesystem)
     if not isinstance(plan, RewritePlan):
         raise TypeError("rewrite_dataset requires a reusable RewritePlan")
@@ -494,6 +501,8 @@ def rewrite_dataset(
     # One listing replaces per-file existence requests for outputs and parents.
     listing = (target.filesystem.get_file_info(fs.FileSelector(target.path, recursive=True))
                if root_info.type == fs.FileType.Directory else [])
+    if not ignore_table_metadata:
+        check_destination(destination, destination_filesystem, listing=listing)
     existing = {info.path: info for info in listing}
     store = _checkpoint_store(checkpoint, target, destination_filesystem)
     if scope == "partition":

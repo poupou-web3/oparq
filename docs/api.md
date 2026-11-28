@@ -87,9 +87,18 @@ usually differ from whole-file savings: use them to spot plans that do not
 generalize, not as a forecast. When the inventory has no more files than
 `sample_files`, nothing is held out and `validation` is empty.
 
+`source` may also be a Delta Lake or Iceberg table: its root or a directory
+inside it (path or URI), a `deltalake.DeltaTable`, a PyIceberg table, or an
+`oparq.tables.TableSource`. Only the current snapshot's files are sampled,
+columns take the table's current names, identity partition columns are not
+chosen, an unknown codec level falls back to the codec default, and the plan
+records the table in `RewritePlan.table`. `storage_options` go to delta-rs
+(or PyIceberg's FileIO for an Iceberg directory). See
+[Delta Lake and Iceberg tables](table-formats.md).
+
 `sample_dataset(source, filesystem=None, sample_rows=250_000,
-sample_files=32, sample_method="row_groups", seed=0) -> Table` exposes the
-same sampling separately. `validate_plan(windows, plan, row_group_size=None)`
+sample_files=32, sample_method="row_groups", seed=0, storage_options=None)
+-> Table` exposes the same sampling separately. `validate_plan(windows, plan, row_group_size=None)`
 runs the held-out comparison on `(name, table)` pairs you provide.
 
 ## `RewritePlan`
@@ -108,6 +117,9 @@ strings.
   binds a `SortPlan` to the table's row count.
 - `plan.validation` holds the held-out check written by `fit_dataset`;
   plans saved before it existed load with an empty tuple.
+- `plan.table` records the Delta Lake or Iceberg table a plan was fitted on
+  (format, location, identifier, catalog, snapshot, files and bytes fitted
+  on, partition columns, compression note); `None` for plain Parquet.
 
 `fit` resolves a requested codec-default level into the effective concrete
 level before saving the plan, so fitted defaults are frozen. A manually
@@ -140,6 +152,11 @@ Core options are:
 | `max_temp_directory_size` | `"18GB"` | DuckDB local spill cap |
 | `temp_directory` | System temp location | Parent location for isolated spill directories |
 | `source_filesystem` / `destination_filesystem` | Inferred | Explicit Arrow filesystems |
+| `ignore_table_metadata` | `False` | Treat files of a Delta Lake, Iceberg or Hudi table as plain Parquet |
+
+A source or destination inside a table directory raises `TableFormatError`
+(a `ValueError`) unless `ignore_table_metadata=True`; `read_parquet` takes
+the same option. See [Delta Lake and Iceberg tables](table-formats.md).
 
 Writer/planning controls can be passed through for the applicable path.
 A source page index and bloom filters are rebuilt for the new row order:
@@ -206,6 +223,30 @@ Shards, workers, checkpoints and `progress` work per partition; see
 Prefetched files are fetched whole, larger ones as concurrent 16 MiB ranges,
 and decoded from memory; their buffers count toward the live allocation the
 scheduler checks. A failed prefetch falls back to a direct read.
+
+## `oparq.tables`: Delta Lake and Iceberg maintenance
+
+Apply a plan fitted on a table with the table's own tools. Install
+`oparq[delta]` (delta-rs 1.6.4+) or `oparq[iceberg]` (PyIceberg 0.11+).
+See [Delta Lake and Iceberg tables](table-formats.md).
+
+| Function | Returns |
+| --- | --- |
+| `rewrite_delta(table, plan, *, partitions=None, target_file_size="512MiB", compression=None, compression_level=None, row_group_size=None, storage_options=None, filesystem=None, max_attempts=5, force=False)` | Sorts each partition's live files by the plan and commits the swap through delta-rs as `dataChange=false`, after checking the files read are still live; `DeltaRewriteResult` with one `DeltaPartitionRewrite` per partition |
+| `iceberg_rewrite_sql(plan, table=None, *, target_file_size=None, where=None, rewrite_all=True, partial_progress=True)` | Spark `CALL <catalog>.system.rewrite_data_files(...)` with the sort strategy |
+| `iceberg_write_order_sql(plan, table=None)` | Spark `ALTER TABLE ... WRITE ORDERED BY ...` |
+| `iceberg_sort_order(plan)` | The order string, e.g. `"a ASC NULLS LAST, b ASC NULLS LAST"` |
+| `apply_iceberg_sort_order(table, plan)` | Sets a PyIceberg table's sort order (metadata commit) |
+| `delta_optimize_sql(plan, table=None, *, where=None, limit=1)` | Spark `OPTIMIZE ... ZORDER BY (...)` |
+| `zorder_columns(plan, limit=1)` | Leading plan keys for a Z-order |
+| `sort_rows(rows, plan)` | Rows in the plan's order, without requiring the training schema |
+| `table_commands(plan, *, table=None, target_file_size=None)` | Labelled, ready-to-run commands for the plan's table |
+| `open_table(source, *, filesystem=None, storage_options=None)` | `(TableSource, sub-path)`, or `None` for plain Parquet |
+| `from_delta(table)` / `from_iceberg(table)` | `TableSource`: the live files of one snapshot |
+
+`table` in the SQL helpers is the name Spark uses (`catalog.namespace.table`
+for Iceberg); it defaults to the one recorded in `plan.table` when known.
+Plans with frequency-ranked values or no keys are refused.
 
 ## Planning and in-memory helpers
 

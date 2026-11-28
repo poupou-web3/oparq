@@ -175,6 +175,8 @@ class RewritePlan:
     schema_base64: str | None = None
     # Held-out check written by fit_dataset: per-file input-order vs plan bytes.
     validation: tuple[dict[str, Any], ...] = ()
+    # The Delta Lake or Iceberg table (and snapshot) the plan was fitted on.
+    table: dict[str, Any] | None = None
 
     def _recorded_schema(self) -> pa.Schema | None:
         if self.schema_base64 is None:
@@ -264,6 +266,7 @@ class RewritePlan:
             evaluations=tuple(payload.get("evaluations", ())),
             schema_base64=payload.get("schema_base64"),
             validation=tuple(payload.get("validation", ())),
+            table=payload.get("table"),
         )
         result._recorded_schema()
         return result
