@@ -118,25 +118,13 @@ def iceberg_steps(table, spark_table: str | None = None) -> oparq.RewritePlan:
     print("  # Spark SQL\n  " + tables.iceberg_rewrite_sql(
         plan, name, target_file_size="512MiB").replace("\n", "\n  "))
 
-    # 3b. Without Spark, for tables that fit in memory one partition at a time:
-    #     read a partition, sort it, overwrite it. PyIceberg commits this as a
-    #     data change (delete + append), and it fails if the table changed.
+    # 3b. Without Spark: rewrite_iceberg sorts each partition's live files and
+    #     commits an atomic Iceberg "replace" snapshot (no data change).
     before = iceberg_bytes(table)
-    identity = plan.table["partition_columns"]
-    partitions = {tuple(row[name] for name in identity)
-                  for row in table.inspect.partitions().column("partition").to_pylist()}
-    for values in sorted(partitions, key=str):
-        condition = AlwaysTrue()
-        for column, value in zip(identity, values):
-            term = IsNull(column) if value is None else EqualTo(column, value)
-            condition = term if isinstance(condition, AlwaysTrue) else And(condition, term)
-        rows = table.scan(row_filter=condition).to_arrow()
-        table.overwrite(tables.sort_rows(rows, plan), overwrite_filter=condition)
+    result = tables.rewrite_iceberg(table, plan, target_file_size="512MiB")
     table.refresh()
-    print(f"  PyIceberg sorted overwrite: {before:,} -> {iceberg_bytes(table):,} bytes "
-          f"in {len(partitions)} partitions")
-    # PyIceberg's target-file-size counts uncompressed Arrow bytes, so its
-    # files are smaller than Spark's for the same setting.
+    print(f"  PyIceberg sorted replace: {before:,} -> {iceberg_bytes(table):,} bytes "
+          f"in {len(result.partitions)} partitions (snapshot {result.snapshot_id})")
     return plan
 
 

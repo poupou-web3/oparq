@@ -1,16 +1,17 @@
-# Delta Lake and Iceberg tables
+# Delta Lake, Iceberg and Hudi tables
 
 A Delta Lake, Apache Iceberg or Apache Hudi table lists its current data
 files in its own metadata. Its directory can also hold files the table has
-already removed (until `VACUUM` or orphan-file cleanup), and the table
-records each file's size and statistics. So oparq treats tables differently
-from plain Parquet:
+already removed (until `VACUUM`, orphan-file cleanup or Hudi's cleaner), and
+the table records each file's size and statistics. So oparq treats tables
+differently from plain Parquet:
 
 - `fit_dataset` learns a plan from the files of the table's current snapshot,
-  found through the table's own library.
+  found through the table's library or metadata (`.hoodie/` timeline for Hudi).
 - The plan is applied by the table's own maintenance, which rewrites files and
-  commits the swap atomically: Iceberg's `rewrite_data_files`, Delta's
-  `OPTIMIZE`, or `oparq.tables.rewrite_delta`, which commits through delta-rs.
+  commits the swap atomically: `oparq.tables.rewrite_iceberg` or Spark's
+  `rewrite_data_files`, `oparq.tables.rewrite_delta` or Delta's `OPTIMIZE`,
+  and Hudi's `run_clustering`.
 - `rewrite`, `rewrite_dataset` and `read_parquet` refuse a table's files
   (`TableFormatError`). Rewriting them directly would read removed files
   as live rows, and replacing or adding files behind the table's back breaks
@@ -98,14 +99,32 @@ too small or too large, so well-sized unsorted files would stay as they are.
 keeps its progress if it fails. Pass `where="..."` to limit the rewrite to some
 partitions. These commands need the Iceberg Spark SQL extensions.
 
-**With PyIceberg only.** `tables.apply_iceberg_sort_order(table, plan)` sets the
-table's sort order (a metadata commit), which Spark, Flink and the procedure
-above then use. PyIceberg 0.12 cannot run `rewrite_data_files` itself, and it
-does not sort when it writes. For tables small enough to sort one partition in
-memory, the [example](../examples/table_maintenance.py) reads each partition,
-sorts it with `tables.sort_rows(rows, plan)` and calls `table.overwrite`. That
-commit fails if the table changed meanwhile, but it is recorded as a data
-change (delete and append), unlike the procedure.
+**With Python only (`tables.rewrite_iceberg`).** Without Spark,
+`tables.rewrite_iceberg(table, plan)` sorts each partition's live Parquet files
+(in memory with Arrow, or spilling to disk with `sort_backend="duckdb"`), writes
+new files with `PARQUET:field_id` and Iceberg column statistics, and commits an
+atomic Iceberg `replace` snapshot through PyIceberg (which streaming and
+incremental readers treat as no data change). Set `workers > 1` to sort and
+write partitions in parallel while serializing catalog commits, and
+`update_sort_order=True` to also update the table's default sort order:
+
+```python
+from oparq import tables
+
+result = tables.rewrite_iceberg(
+    table, plan, target_file_size="512MiB",
+    sort_backend="duckdb", workers=4, update_sort_order=True,
+)
+print(result.bytes_before, result.bytes_after, result.snapshot_id)
+```
+
+A rerun skips partitions oparq already wrote with the same keys (`force=True`
+rewrites them). Concurrent appends are preserved; concurrent deletes or
+compactions of the same files abort that partition and clean up its newly
+written files. Tables with active position or equality delete files are
+refused—compact those with Spark's `rewrite_data_files` first.
+`tables.apply_iceberg_sort_order(table, plan)` updates the sort order metadata
+only.
 
 ## Apply it to a Delta table
 
@@ -135,11 +154,17 @@ For each partition, one at a time:
 
 A rerun skips partitions whose files oparq already wrote with the same keys
 (`force=True` rewrites them). `partitions=[{"day": "2026-11-01"}]` selects
-partitions by their logged values. Each partition is sorted in memory. Tables
-with deletion vectors, column mapping, row tracking or Iceberg compatibility
-(UniForm) are refused, because their files carry information a plain rewrite
-would lose; use Z-order for those. Replaced files stay on storage for time
-travel until `VACUUM`. `rewrite_delta` needs `deltalake` 1.6.4 or later.
+partitions by their logged values. Pass `sort_backend="duckdb"` (with optional
+`memory_limit`, `temp_directory` and `duckdb_threads`) to spill large
+partitions to disk instead of sorting in memory, and `workers > 1` to sort and
+write multiple partitions in parallel while serializing log commits. Tables
+with `columnMapping` (`name` or `id` mode) are supported with physical names
+and `PARQUET:field_id` preserved. Tables with deletion vectors, row tracking or
+Iceberg compatibility (UniForm) are refused, because delta-rs's
+`AddAction`/`RemoveAction` APIs cannot preserve deletion vectors, row IDs, or
+synced Iceberg metadata; use Z-order for those. Replaced files stay on storage
+for time travel until `VACUUM`. `rewrite_delta` needs `deltalake` 1.6.4 or
+later.
 
 **Z-order: `OPTIMIZE ... ZORDER BY`.** Delta's built-in optimizer interleaves
 its columns on a Z-order curve instead of sorting, so oparq passes only the
@@ -166,6 +191,22 @@ larger:
 Bin-packing alone (`optimize.compact`) changed sizes by −0.1% and +1.3%. On
 the Hits files, `fit_dataset` kept input order (they are already clustered),
 so there was nothing to apply.
+
+## Apply it to an Apache Hudi table
+
+`fit_dataset` and `oparq fit` read Hudi's `.hoodie/` timeline directly (no
+extra dependency needed), sampling only live Parquet base files while ignoring
+rolled-back commits, replaced file groups, orphan files, and `_hoodie_*`
+metadata columns. Apply the learned plan with Hudi's clustering procedure or
+writer configuration:
+
+```python
+from oparq import tables
+
+plan = oparq.fit_dataset("s3://bucket/warehouse/events_hudi")
+spark.sql(tables.hudi_clustering_sql(plan))
+options = tables.hudi_clustering_options(plan)
+```
 
 ## Full example
 

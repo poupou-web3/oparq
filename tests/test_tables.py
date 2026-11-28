@@ -25,6 +25,7 @@ from oparq.models import RewritePlan
 from oparq.storage import TableFormatError, find_table, inventory_parquet
 
 HAS_DELTA = importlib.util.find_spec("deltalake") is not None
+HAS_DUCKDB = importlib.util.find_spec("duckdb") is not None
 HAS_ICEBERG = (importlib.util.find_spec("pyiceberg") is not None
                and importlib.util.find_spec("sqlalchemy") is not None)
 
@@ -109,7 +110,7 @@ class DetectionTests(unittest.TestCase):
         with self.assertRaises(TableFormatError):
             inventory_parquet(iceberg)
         with self.assertRaises(TableFormatError) as raised:
-            oparq.fit_dataset(hudi, compression_level=None)
+            inventory_parquet(hudi)
         self.assertEqual(raised.exception.table_format, "hudi")
 
     def test_a_plain_metadata_directory_is_not_a_table(self):
@@ -418,6 +419,60 @@ class DeltaTests(unittest.TestCase):
         self.assertIn("ZORDER BY (", text)
         self.assertEqual(RewritePlan.load(destination).table["format"], "delta")
 
+    @unittest.skipUnless(HAS_DUCKDB, "duckdb is not installed")
+    def test_rewrite_delta_duckdb_spilling_and_workers(self):
+        before = self.DeltaTable(self.uri).to_pyarrow_table()
+        plan = _plan()
+        with tempfile.TemporaryDirectory() as spill:
+            result = tables.rewrite_delta(
+                self.uri, plan, target_file_size="16KiB",
+                compression="zstd", compression_level=1,
+                sort_backend="duckdb", memory_limit="256MB",
+                temp_directory=spill, duckdb_threads=2, workers=2,
+            )
+        self.assertEqual(len(result.partitions), 3)
+        self.assertTrue(all(not item.skipped for item in result.partitions))
+        after = self.DeltaTable(self.uri).to_pyarrow_table()
+        self.assertTrue(_sorted(before).equals(_sorted(after)))
+        # Every written file is sorted by the plan keys.
+        source = tables.from_delta(self.DeltaTable(self.uri))
+        for path in source.files:
+            piece = pq.read_table(path)
+            expected = tables.sort_rows(piece, plan)
+            self.assertTrue(piece.equals(expected))
+        rerun = tables.rewrite_delta(self.uri, plan, sort_backend="duckdb", workers=2)
+        self.assertTrue(all(item.skipped for item in rerun.partitions))
+
+    def test_rewrite_delta_column_mapping(self):
+        cm_dir = Path(self.directory.name) / "cm_events"
+        for seed in range(2):
+            self.write_deltalake(
+                str(cm_dir), _rows(seed, 600, regions=("us", "eu")),
+                partition_by=["region"], mode="append",
+                configuration={
+                    "delta.columnMapping.mode": "name",
+                    "delta.minReaderVersion": "2",
+                    "delta.minWriterVersion": "5",
+                },
+            )
+        dt = self.DeltaTable(str(cm_dir))
+        plan = _plan()
+        result = tables.rewrite_delta(dt, plan, compression="zstd", compression_level=1, workers=2)
+        self.assertEqual(len(result.partitions), 2)
+        self.assertTrue(all(not item.skipped for item in result.partitions))
+        # Verify PARQUET:field_id and physical column names are preserved in rewritten files.
+        reloaded = self.DeltaTable(str(cm_dir))
+        source = tables.from_delta(reloaded)
+        self.assertEqual(len(source.files), 2)
+        for path in source.files:
+            schema = pq.read_schema(path)
+            for field in schema:
+                self.assertIn(b"PARQUET:field_id", field.metadata or {})
+            logical = source.logical(pq.read_table(path))
+            self.assertTrue(logical.equals(tables.sort_rows(logical, plan)))
+        rerun = tables.rewrite_delta(reloaded, plan)
+        self.assertTrue(all(item.skipped for item in rerun.partitions))
+
 
 @unittest.skipUnless(HAS_ICEBERG, "pyiceberg and sqlalchemy are not installed")
 class IcebergTests(unittest.TestCase):
@@ -497,8 +552,212 @@ class IcebergTests(unittest.TestCase):
                   "--spark-table", "spark_cat.db.events"])
         text = output.getvalue()
         self.assertIn("table: Iceberg db.events", text)
+        self.assertIn("oparq.tables.rewrite_iceberg(", text)
         self.assertIn("CALL spark_cat.system.rewrite_data_files(", text)
         self.assertIn("ALTER TABLE spark_cat.db.events WRITE ORDERED BY", text)
+
+    def test_rewrite_iceberg_replace_snapshot_and_idempotency(self):
+        from pyiceberg.table.snapshots import Operation
+
+        before = self.table.scan().to_arrow()
+        plan = oparq.fit_dataset(self.table, validation_files=0)
+        result = tables.rewrite_iceberg(
+            self.table, plan, target_file_size="512KiB", update_sort_order=True,
+        )
+        self.assertEqual(len(result.partitions), 3)
+        self.assertTrue(all(not item.skipped for item in result.partitions))
+        self.assertIsNotNone(result.snapshot_id)
+
+        reloaded = self.catalog.load_table("db.events")
+        snap = reloaded.current_snapshot()
+        self.assertEqual(snap.summary.operation, Operation.REPLACE)
+        after = reloaded.scan().to_arrow().cast(before.schema)
+        self.assertTrue(_sorted(before).equals(_sorted(after)))
+        # Every rewritten Parquet file preserves PARQUET:field_id and is sorted by the plan.
+        source = tables.from_iceberg(reloaded)
+        for path in source.files:
+            schema = pq.read_schema(path, filesystem=source.filesystem)
+            for field in schema:
+                self.assertIn(b"PARQUET:field_id", field.metadata or {})
+            piece = source.logical(pq.read_table(path, filesystem=source.filesystem))
+            self.assertTrue(piece.equals(tables.sort_rows(piece, plan)))
+        # Sort order metadata was updated as requested.
+        order = reloaded.sort_order()
+        iceberg_schema = reloaded.schema()
+        self.assertEqual([iceberg_schema.find_column_name(f.source_id) for f in order.fields],
+                         list(plan.sort_keys))
+        # Rerun skips already-sorted partitions; force=True rewrites them.
+        rerun = tables.rewrite_iceberg(reloaded, plan)
+        self.assertTrue(all(item.skipped for item in rerun.partitions))
+        forced = tables.rewrite_iceberg(reloaded, plan, partitions=[{"region": "us"}], force=True)
+        self.assertEqual(len(forced.partitions), 1)
+        self.assertFalse(forced.partitions[0].skipped)
+
+    @unittest.skipUnless(HAS_DUCKDB, "duckdb is not installed")
+    def test_rewrite_iceberg_duckdb_spilling_and_workers(self):
+        from pyiceberg.table.snapshots import Operation
+
+        before = self.table.scan().to_arrow()
+        plan = oparq.fit_dataset(self.table, validation_files=0)
+        with tempfile.TemporaryDirectory() as spill:
+            result = tables.rewrite_iceberg(
+                self.table, plan, target_file_size="16KiB",
+                sort_backend="duckdb", memory_limit="256MB",
+                temp_directory=spill, duckdb_threads=2, workers=2,
+            )
+        self.assertEqual(len(result.partitions), 3)
+        self.assertTrue(all(not item.skipped for item in result.partitions))
+        reloaded = self.catalog.load_table("db.events")
+        self.assertEqual(reloaded.current_snapshot().summary.operation, Operation.REPLACE)
+        self.assertTrue(_sorted(before).equals(_sorted(reloaded.scan().to_arrow().cast(before.schema))))
+
+    def test_rewrite_iceberg_concurrency_and_guards(self):
+        from oparq import io as oparq_io
+        from pyiceberg.table import StaticTable
+
+        plan = oparq.fit_dataset(self.table, validation_files=0)
+        # StaticTable is refused.
+        static = StaticTable.from_metadata(self.table.metadata_location)
+        with self.assertRaisesRegex(ValueError, "catalog-backed"):
+            tables.rewrite_iceberg(static, plan)
+
+        # Active delete files are refused.
+        fake_task = type("T", (), {"delete_files": {object()}, "file": None})()
+        with patch.object(type(self.table.scan()), "plan_files", return_value=[fake_task]):
+            with self.assertRaisesRegex(ValueError, "delete files"):
+                tables.rewrite_iceberg(self.table, plan)
+
+        # Concurrent append is kept when rewriting one partition.
+        before = self.table.scan().to_arrow().num_rows
+        extra = _rows(30, 12, regions=("us",)).rename_columns(
+            ["region", "user_id", "state", "url", "amount"]
+        )
+        extra = extra.append_column("note", pa.array(["extra"] * extra.num_rows))
+        original_write = oparq_io.write
+        done = []
+
+        def concurrent_append(*args, **kwargs):
+            res = original_write(*args, **kwargs)
+            if not done:
+                done.append(True)
+                self.catalog.load_table("db.events").append(extra)
+            return res
+
+        with patch.object(oparq_io, "write", concurrent_append):
+            tables.rewrite_iceberg(self.table, plan, partitions=[{"region": "us"}])
+        reloaded = self.catalog.load_table("db.events")
+        self.assertEqual(reloaded.scan().to_arrow().num_rows, before + 12)
+
+
+class HudiTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name) / "events_hudi"
+        hoodie = self.root / ".hoodie"
+        hoodie.mkdir(parents=True)
+        (hoodie / "hoodie.properties").write_text(
+            "hoodie.table.name=events_hudi\n"
+            "hoodie.table.type=COPY_ON_WRITE\n"
+            "hoodie.table.partition.fields=region\n",
+            encoding="utf-8",
+        )
+
+        def write_hudi_file(rel_path: str, table: pa.Table) -> int:
+            # Include _hoodie_* metadata columns as real Hudi Parquet files do.
+            n = table.num_rows
+            with_meta = table.append_column(
+                "_hoodie_commit_time", pa.array(["20260101000000"] * n)
+            ).append_column(
+                "_hoodie_record_key", pa.array([f"k-{i}" for i in range(n)])
+            )
+            full = self.root / rel_path
+            full.parent.mkdir(parents=True, exist_ok=True)
+            pq.write_table(with_meta, full, compression="zstd")
+            return full.stat().st_size
+
+        # Commit 1: two partitions
+        p1 = "region=us/fg1_20260101000000.parquet"
+        p2 = "region=eu/fg2_20260101000000.parquet"
+        s1 = write_hudi_file(p1, _rows(1, 1200, regions=("us",)))
+        s2 = write_hudi_file(p2, _rows(2, 1200, regions=("eu",)))
+        (hoodie / "20260101000000.commit").write_text(json.dumps({
+            "partitionToWriteStats": {
+                "region=us": [{"fileId": "fg1", "path": p1, "fileSizeInBytes": s1}],
+                "region=eu": [{"fileId": "fg2", "path": p2, "fileSizeInBytes": s2}],
+            }
+        }), encoding="utf-8")
+
+        # Commit 2: rolled-back commit (must NOT be sampled!)
+        p_bad = "region=us/fg_bad_20260101000100.parquet"
+        s_bad = write_hudi_file(p_bad, _rows(99, 500, regions=("us",)))
+        (hoodie / "20260101000100.commit").write_text(json.dumps({
+            "partitionToWriteStats": {
+                "region=us": [{"fileId": "fg_bad", "path": p_bad, "fileSizeInBytes": s_bad}],
+            }
+        }), encoding="utf-8")
+        (hoodie / "20260101000130.rollback").write_text(json.dumps({
+            "commitsRollback": ["20260101000100"],
+        }), encoding="utf-8")
+
+        # Commit 3: replacecommit replaces fg1 with fg3
+        p3 = "region=us/fg3_20260101000200.parquet"
+        s3 = write_hudi_file(p3, _rows(3, 1200, regions=("us",)))
+        (hoodie / "20260101000200.replacecommit").write_text(json.dumps({
+            "partitionToReplaceFileIds": {"region=us": ["fg1"]},
+            "partitionToWriteStats": {
+                "region=us": [{"fileId": "fg3", "path": p3, "fileSizeInBytes": s3}],
+            }
+        }), encoding="utf-8")
+
+        # Orphan unreferenced file (must NOT be sampled!)
+        write_hudi_file("region=us/orphan.parquet", _rows(44, 300, regions=("us",)))
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def test_from_hudi_fit_and_commands(self):
+        source = tables.from_hudi(self.root)
+        self.assertEqual(source.format, "hudi")
+        self.assertEqual(source.identifier, "events_hudi")
+        self.assertEqual(source.snapshot, 20260101000200)
+        self.assertEqual(source.partition_columns, ("region",))
+        basenames = sorted(Path(p).name for p in source.files)
+        self.assertEqual(basenames, ["fg2_20260101000000.parquet", "fg3_20260101000200.parquet"])
+
+        plan = oparq.fit_dataset(self.root, compression="zstd", compression_level=1, validation_files=0)
+        self.assertEqual(plan.table["format"], "hudi")
+        self.assertEqual(plan.table["files"], 2)
+        self.assertNotIn("region", plan.sort_keys)
+        self.assertTrue(all(not k.startswith("_hoodie_") for k in plan.sort_keys))
+        self.assertTrue(all(not k.startswith("_hoodie_") for k, _ in plan.column_types))
+
+        # Partition subset fitting
+        subset = oparq.fit_dataset(self.root / "region=us", compression="zstd", compression_level=1,
+                                   validation_files=0)
+        self.assertEqual(subset.table["files"], 1)
+        self.assertEqual(subset.table["table_files"], 2)
+
+        # Commands & SQL
+        sql = tables.hudi_clustering_sql(plan, predicate="region = 'us'")
+        self.assertIn("CALL run_clustering(", sql)
+        self.assertIn("table => 'events_hudi'", sql)
+        self.assertIn("predicate => 'region = \\'us\\''", sql)
+        opts = tables.hudi_clustering_options(plan)
+        self.assertEqual(opts["hoodie.clustering.plan.strategy.sort.columns"],
+                         ",".join(plan.sort_keys))
+        cmds = tables.table_commands(plan)
+        self.assertTrue(any("CALL run_clustering(" in cmd for cmd in cmds.values()))
+
+    def test_cli_fit_hudi(self):
+        destination = Path(self.directory.name) / "hudi-plan.json"
+        output = io.StringIO()
+        with redirect_stdout(output):
+            main(["fit", str(self.root), str(destination), "--compression", "zstd",
+                  "--compression-level", "1"])
+        text = output.getvalue()
+        self.assertIn("table: Apache Hudi events_hudi", text)
+        self.assertIn("2 live files", text)
+        self.assertIn("CALL run_clustering(", text)
 
 
 @unittest.skipUnless(HAS_DELTA and HAS_ICEBERG, "deltalake, pyiceberg and sqlalchemy are needed")
@@ -513,7 +772,7 @@ class ExampleTests(unittest.TestCase):
             module.main(Path(directory), rows=8000)
         text = output.getvalue()
         self.assertIn("sorted rewrite:", text)
-        self.assertIn("PyIceberg sorted overwrite:", text)
+        self.assertIn("PyIceberg sorted replace:", text)
         self.assertIn("CALL spark_catalog.system.rewrite_data_files(", text)
 
 
