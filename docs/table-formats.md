@@ -131,17 +131,24 @@ oparq rewrite-table db.events --plan events-plan.json \
 ```
 
 A rerun skips partitions oparq already wrote with the same keys (`force=True`
-rewrites them). Concurrent appends are preserved; concurrent deletes or
-compactions of the same files abort that partition and clean up its newly
-written files. By default (`on_delete_files="skip"`), partitions with active
-position or equality delete files are skipped (`skip_reason="delete_files"`)
-while clean partitions are rewritten. Pass `on_delete_files="apply"` to rewrite
-partitions with position delete files through PyIceberg's delete-applying scan
-(partitions with equality delete files are still skipped with
-`skip_reason="equality_delete_files"`), or `on_delete_files="error"` to refuse
-targeted partitions with active delete files.
-`tables.apply_iceberg_sort_order(table, plan)` updates the sort order metadata
-only.
+rewrites them). By default, a rewritten partition is committed only when its
+candidate files are strictly smaller than the files they replace; otherwise
+the candidate files are removed and the partition is skipped with
+`skip_reason="no_size_reduction"` (pass `allow_growth=True` to commit anyway).
+Pass `dry_run=True` to preview affected partitions without writing or
+committing, `progress=fn` to receive `(partition_result, completed, total)` as
+each partition finishes, and `shard="i/N"` (or `(i, N)`) to split partitions
+disjointly across workers or machines. Concurrent appends are preserved;
+concurrent deletes or compactions of the same files abort that partition and
+clean up its newly written files. By default (`on_delete_files="skip"`),
+partitions with active position or equality delete files are skipped
+(`skip_reason="delete_files"`) while clean partitions are rewritten. Pass
+`on_delete_files="apply"` to rewrite partitions with position delete files
+through PyIceberg's delete-applying scan (partitions with equality delete files
+are still skipped with `skip_reason="equality_delete_files"`), or
+`on_delete_files="error"` to refuse targeted partitions with active delete
+files. `tables.apply_iceberg_sort_order(table, plan)` updates the sort order
+metadata only.
 
 ## Apply it to a Delta table
 
@@ -178,9 +185,16 @@ For each partition, one at a time:
    removes the files written for it. Partitions already committed stay done.
 
 A rerun skips partitions whose files oparq already wrote with the same keys
-(`force=True` rewrites them). `partitions=[{"day": "2026-11-01"}]` selects
-partitions by their logged values. Pass `sort_backend="duckdb"` (with optional
-`memory_limit`, `temp_directory` and `duckdb_threads`) to spill large
+(`force=True` rewrites them). By default, a rewritten partition is committed
+only when its candidate files are strictly smaller than the files they
+replace; otherwise the candidate files are deleted and the partition is
+skipped with `skip_reason="no_size_reduction"` (pass `allow_growth=True` to commit
+anyway). Pass `dry_run=True` to preview affected partitions without writing or
+committing, `progress=fn` to receive `(partition_result, completed, total)` as
+each partition finishes, and `shard="i/N"` (or `(i, N)`) to split partitions
+disjointly across workers or machines. `partitions=[{"day": "2026-11-01"}]`
+selects partitions by their logged values. Pass `sort_backend="duckdb"` (with
+optional `memory_limit`, `temp_directory` and `duckdb_threads`) to spill large
 partitions to disk instead of sorting in memory, and `workers > 1` to sort and
 write multiple partitions in parallel while serializing log commits. Tables
 with `columnMapping` (`name` or `id` mode) are supported with physical names

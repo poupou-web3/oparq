@@ -306,7 +306,8 @@ class DeltaTests(unittest.TestCase):
         rerun_same = tables.rewrite_delta(uri, plan_end, compression="zstd", compression_level=1)
         self.assertTrue(rerun_same.partitions[0].skipped)
         plan_start = _plan(("status", "user_id"), null_placement="at_start")
-        rerun_diff = tables.rewrite_delta(uri, plan_start, compression="zstd", compression_level=1)
+        rerun_diff = tables.rewrite_delta(uri, plan_start, compression="zstd", compression_level=1,
+                                          allow_growth=True)
         self.assertFalse(rerun_diff.partitions[0].skipped)
 
     def test_rewrite_delta_sorts_and_keeps_every_row(self):
@@ -537,6 +538,112 @@ class DeltaTests(unittest.TestCase):
         rerun = tables.rewrite_delta(reloaded, plan)
         self.assertTrue(all(item.skipped for item in rerun.partitions))
 
+    def test_rewrite_delta_non_growth_guard(self):
+        plan = _plan(("status", "user_id"))
+        # First rewrite shrinks the 4-file partition into 1 sorted zstd file.
+        first = tables.rewrite_delta(
+            self.uri, plan, partitions=[{"region": "us"}],
+            compression="zstd", compression_level=3,
+        )
+        self.assertFalse(first.partitions[0].skipped)
+        version_before = self.DeltaTable(self.uri).version()
+
+        # Rewriting the already-optimal single file with compression="none" grows it;
+        # the non-growth guard must delete candidates and skip commit.
+        guarded = tables.rewrite_delta(
+            self.uri, plan, partitions=[{"region": "us"}],
+            compression="none", compression_level=None, force=True,
+        )
+        self.assertEqual(len(guarded.partitions), 1)
+        part = guarded.partitions[0]
+        self.assertTrue(part.skipped)
+        self.assertEqual(part.skip_reason, "no_size_reduction")
+        self.assertEqual(part.files_removed, 0)
+        self.assertEqual(part.files_added, 0)
+        self.assertIsNone(part.version)
+        self.assertEqual(part.bytes_after, part.bytes_before)
+        self.assertEqual(guarded.bytes_before, 0)
+        self.assertEqual(guarded.bytes_after, 0)
+        self.assertIsNone(guarded.version)
+        self.assertEqual(self.DeltaTable(self.uri).version(), version_before)
+        live_uris = {Path(u).resolve() for u in self.DeltaTable(self.uri).file_uris()}
+        on_disk = {p.resolve() for p in Path(self.uri).rglob("*-oparq.parquet")}
+        self.assertTrue(on_disk <= live_uris)
+
+        # Equal size (re-encoding the exact same sorted zstd file) is also guarded.
+        equal = tables.rewrite_delta(
+            self.uri, plan, partitions=[{"region": "us"}],
+            compression="zstd", compression_level=3, force=True,
+        )
+        self.assertTrue(equal.partitions[0].skipped)
+        self.assertEqual(equal.partitions[0].skip_reason, "no_size_reduction")
+        self.assertEqual(self.DeltaTable(self.uri).version(), version_before)
+
+        # allow_growth=True overrides the guard and commits.
+        allowed = tables.rewrite_delta(
+            self.uri, plan, partitions=[{"region": "us"}],
+            compression="none", compression_level=None, force=True, allow_growth=True,
+        )
+        self.assertEqual(len(allowed.partitions), 1)
+        self.assertFalse(allowed.partitions[0].skipped)
+        self.assertIsNone(allowed.partitions[0].skip_reason)
+        self.assertGreater(allowed.bytes_after, allowed.bytes_before)
+        self.assertGreater(self.DeltaTable(self.uri).version(), version_before)
+
+    def test_rewrite_delta_dry_run_progress_and_shard(self):
+        plan = _plan(("status", "user_id"))
+        version_before = self.DeltaTable(self.uri).version()
+
+        # dry_run previews affected partitions without writing or committing.
+        preview_events = []
+        preview = tables.rewrite_delta(
+            self.uri, plan, dry_run=True,
+            progress=lambda item, done, total: preview_events.append((item, done, total)),
+        )
+        self.assertTrue(preview.dry_run)
+        self.assertIsNone(preview.version)
+        self.assertEqual(len(preview.partitions), 3)
+        self.assertTrue(all(not p.skipped and p.skip_reason is None for p in preview.partitions))
+        self.assertTrue(all(p.files_removed == 4 and p.files_added == 0 for p in preview.partitions))
+        self.assertTrue(all(p.rows > 0 and p.bytes_before > 0 for p in preview.partitions))
+        self.assertGreater(preview.bytes_before, 0)
+        self.assertEqual([(d, t) for _, d, t in preview_events], [(1, 3), (2, 3), (3, 3)])
+        self.assertEqual(self.DeltaTable(self.uri).version(), version_before)
+        self.assertEqual(list(Path(self.uri).rglob("*-oparq.parquet")), [])
+
+        # Invalid shard is rejected before doing work.
+        with self.assertRaises(ValueError):
+            tables.rewrite_delta(self.uri, plan, shard="3/3")
+        with self.assertRaises(ValueError):
+            tables.rewrite_delta(self.uri, plan, shard="bad")
+
+        # Shards partition the table disjointly and cover every partition.
+        seen_partitions = []
+        for shard_index in range(3):
+            progress_events = []
+            res = tables.rewrite_delta(
+                self.uri, plan, compression="zstd", compression_level=3,
+                shard=f"{shard_index}/3", workers=2,
+                progress=lambda item, done, total, ev=progress_events: ev.append((item, done, total)),
+            )
+            self.assertEqual(res.shard, (shard_index, 3))
+            self.assertFalse(res.dry_run)
+            self.assertEqual(
+                [(d, t) for _, d, t in progress_events],
+                [(i, len(res.partitions)) for i in range(1, len(res.partitions) + 1)],
+            )
+            for item in res.partitions:
+                self.assertFalse(item.skipped)
+                seen_partitions.append(item.partition["region"])
+        self.assertEqual(sorted(seen_partitions), ["ap/south", "eu west", "us"])
+
+        # dry_run after full rewrite reports all partitions as already_sorted.
+        after_preview = tables.rewrite_delta(self.uri, plan, dry_run=True, shard=(0, 1))
+        self.assertEqual(after_preview.shard, (0, 1))
+        self.assertTrue(all(p.skipped and p.skip_reason == "already_sorted"
+                            for p in after_preview.partitions))
+        self.assertEqual(after_preview.bytes_before, 0)
+
 
 @unittest.skipUnless(HAS_ICEBERG, "pyiceberg and sqlalchemy are not installed")
 class IcebergTests(unittest.TestCase):
@@ -707,10 +814,12 @@ class IcebergTests(unittest.TestCase):
         iceberg_schema = reloaded.schema()
         self.assertEqual([iceberg_schema.find_column_name(f.source_id) for f in order.fields],
                          list(plan.sort_keys))
-        # Rerun skips already-sorted partitions; force=True rewrites them.
+        # Rerun skips already-sorted partitions; force=True + allow_growth=True rewrites them.
         rerun = tables.rewrite_iceberg(reloaded, plan)
-        self.assertTrue(all(item.skipped for item in rerun.partitions))
-        forced = tables.rewrite_iceberg(reloaded, plan, partitions=[{"region": "us"}], force=True)
+        self.assertTrue(all(item.skipped and item.skip_reason == "already_sorted"
+                            for item in rerun.partitions))
+        forced = tables.rewrite_iceberg(reloaded, plan, partitions=[{"region": "us"}],
+                                        force=True, allow_growth=True)
         self.assertEqual(len(forced.partitions), 1)
         self.assertFalse(forced.partitions[0].skipped)
 
@@ -725,6 +834,7 @@ class IcebergTests(unittest.TestCase):
                 self.table, plan, target_file_size="16KiB",
                 sort_backend="duckdb", memory_limit="256MB",
                 temp_directory=spill, duckdb_threads=2, workers=2,
+                allow_growth=True,
             )
         self.assertEqual(len(result.partitions), 3)
         self.assertTrue(all(not item.skipped for item in result.partitions))
@@ -770,6 +880,124 @@ class IcebergTests(unittest.TestCase):
             tables.rewrite_iceberg(self.table, plan, partitions=[{"region": "us"}])
         reloaded = self.catalog.load_table("db.events")
         self.assertEqual(reloaded.scan().to_arrow().num_rows, before + 12)
+
+    def test_rewrite_iceberg_non_growth_guard(self):
+        from pyiceberg.table.snapshots import Operation
+
+        plan = oparq.fit_dataset(self.table, validation_files=0)
+        # First rewrite shrinks the partition into 1 sorted zstd file.
+        first = tables.rewrite_iceberg(
+            self.table, plan, partitions=[{"region": "us"}],
+        )
+        self.assertFalse(first.partitions[0].skipped)
+        reloaded = self.catalog.load_table("db.events")
+        snap_before = reloaded.current_snapshot().snapshot_id
+        data_root = Path(self.directory.name)
+        live_before = {Path(p).resolve() for p in tables.from_iceberg(reloaded).files}
+
+        # Rewriting the already-optimal single file with compression="none" grows it;
+        # the non-growth guard must delete candidates and skip commit.
+        guarded = tables.rewrite_iceberg(
+            reloaded, plan, partitions=[{"region": "us"}],
+            compression="none", compression_level=None, force=True,
+        )
+        self.assertEqual(len(guarded.partitions), 1)
+        part = guarded.partitions[0]
+        self.assertTrue(part.skipped)
+        self.assertEqual(part.skip_reason, "no_size_reduction")
+        self.assertEqual(part.files_removed, 0)
+        self.assertEqual(part.files_added, 0)
+        self.assertIsNone(part.snapshot_id)
+        self.assertEqual(part.bytes_after, part.bytes_before)
+        self.assertEqual(guarded.bytes_before, 0)
+        self.assertEqual(guarded.bytes_after, 0)
+        self.assertIsNone(guarded.snapshot_id)
+        self.assertEqual(self.catalog.load_table("db.events").current_snapshot().snapshot_id,
+                         snap_before)
+        on_disk = {p.resolve() for p in data_root.rglob("*-oparq.parquet")}
+        self.assertTrue(on_disk <= live_before)
+
+        # Equal size (re-encoding the exact same sorted zstd file) is also guarded.
+        equal = tables.rewrite_iceberg(
+            reloaded, plan, partitions=[{"region": "us"}], force=True,
+        )
+        self.assertTrue(equal.partitions[0].skipped)
+        self.assertEqual(equal.partitions[0].skip_reason, "no_size_reduction")
+        self.assertEqual(self.catalog.load_table("db.events").current_snapshot().snapshot_id,
+                         snap_before)
+
+        # allow_growth=True overrides the guard and commits a REPLACE snapshot.
+        allowed = tables.rewrite_iceberg(
+            reloaded, plan, partitions=[{"region": "us"}],
+            compression="none", compression_level=None, force=True, allow_growth=True,
+        )
+        self.assertEqual(len(allowed.partitions), 1)
+        self.assertFalse(allowed.partitions[0].skipped)
+        self.assertIsNone(allowed.partitions[0].skip_reason)
+        self.assertGreater(allowed.bytes_after, allowed.bytes_before)
+        after_table = self.catalog.load_table("db.events")
+        self.assertNotEqual(after_table.current_snapshot().snapshot_id, snap_before)
+        self.assertEqual(after_table.current_snapshot().summary.operation, Operation.REPLACE)
+
+    def test_rewrite_iceberg_dry_run_progress_and_shard(self):
+        plan = oparq.fit_dataset(self.table, validation_files=0)
+        snap_before = self.table.current_snapshot().snapshot_id
+        sort_order_before = self.table.sort_order().order_id
+        data_root = Path(self.directory.name)
+
+        # dry_run previews affected partitions without writing, committing, or updating sort order.
+        preview_events = []
+        preview = tables.rewrite_iceberg(
+            self.table, plan, dry_run=True, update_sort_order=True,
+            progress=lambda item, done, total: preview_events.append((item, done, total)),
+        )
+        self.assertTrue(preview.dry_run)
+        self.assertIsNone(preview.snapshot_id)
+        self.assertEqual(len(preview.partitions), 3)
+        self.assertTrue(all(not p.skipped and p.skip_reason is None for p in preview.partitions))
+        self.assertTrue(all(p.files_removed > 0 and p.files_added == 0 for p in preview.partitions))
+        self.assertTrue(all(p.rows > 0 and p.bytes_before > 0 for p in preview.partitions))
+        self.assertGreater(preview.bytes_before, 0)
+        self.assertEqual([(d, t) for _, d, t in preview_events], [(1, 3), (2, 3), (3, 3)])
+        reloaded = self.catalog.load_table("db.events")
+        self.assertEqual(reloaded.current_snapshot().snapshot_id, snap_before)
+        self.assertEqual(reloaded.sort_order().order_id, sort_order_before)
+        self.assertEqual(list(data_root.rglob("*-oparq.parquet")), [])
+
+        # Invalid shard is rejected.
+        with self.assertRaises(ValueError):
+            tables.rewrite_iceberg(self.table, plan, shard="2/2")
+        with self.assertRaises(ValueError):
+            tables.rewrite_iceberg(self.table, plan, shard="nope")
+
+        # Shards partition the table disjointly and cover every partition.
+        seen_partitions = []
+        for shard_index in range(3):
+            progress_events = []
+            res = tables.rewrite_iceberg(
+                self.catalog.load_table("db.events"), plan,
+                shard=f"{shard_index}/3", workers=2,
+                progress=lambda item, done, total, ev=progress_events: ev.append((item, done, total)),
+            )
+            self.assertEqual(res.shard, (shard_index, 3))
+            self.assertFalse(res.dry_run)
+            self.assertEqual(
+                [(d, t) for _, d, t in progress_events],
+                [(i, len(res.partitions)) for i in range(1, len(res.partitions) + 1)],
+            )
+            for item in res.partitions:
+                self.assertFalse(item.skipped)
+                seen_partitions.append(item.partition["region"])
+        self.assertEqual(sorted(seen_partitions), ["ap/south", "eu west", "us"])
+
+        # dry_run after full rewrite reports all partitions as already_sorted.
+        after_preview = tables.rewrite_iceberg(
+            self.catalog.load_table("db.events"), plan, dry_run=True, shard=(0, 1),
+        )
+        self.assertEqual(after_preview.shard, (0, 1))
+        self.assertTrue(all(p.skipped and p.skip_reason == "already_sorted"
+                            for p in after_preview.partitions))
+        self.assertEqual(after_preview.bytes_before, 0)
 
     def _commit_position_deletes(self, table, data_file, positions: list[int]) -> None:
         import uuid
