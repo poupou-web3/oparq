@@ -170,11 +170,16 @@ def _source_inventory(source: Any, filesystem: fs.FileSystem | None,
                       storage_options: dict[str, str] | None) -> Any:
     """A table's live files (Delta Lake, Iceberg), else a listing of plain Parquet."""
 
-    from .storage import inventory_parquet
+    from .storage import filesystem_from_storage_options, inventory_parquet
     from .tables import table_inventory
 
     inventory = table_inventory(source, filesystem=filesystem, storage_options=storage_options)
-    return inventory if inventory is not None else inventory_parquet(source, filesystem)
+    if inventory is not None:
+        return inventory
+    resolved_fs = filesystem
+    if resolved_fs is None and isinstance(source, (str, Path)):
+        resolved_fs = filesystem_from_storage_options(str(source), storage_options)
+    return inventory_parquet(source, resolved_fs)
 
 
 def sample_dataset(

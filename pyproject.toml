@@ -50,8 +50,11 @@ oparq = "oparq.cli:main"
 
 [dependency-groups]
 release = ["twine>=6,<7", "huggingface-hub>=2,<3"]
-# Iceberg tests use PyIceberg's SQLite catalog.
-tables-test = ["sqlalchemy>=2,<3"]
+# Iceberg tests use PyIceberg's SQLite catalog; S3 integration tests use Moto's local server.
+tables-test = [
+    "moto[server]>=5,<6",
+    "sqlalchemy>=2,<3",
+]
 
 [build-system]
 requires = ["uv_build>=0.12.5,<0.13.0"]
