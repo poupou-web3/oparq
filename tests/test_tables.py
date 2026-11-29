@@ -443,6 +443,70 @@ class DeltaTests(unittest.TestCase):
         rerun = tables.rewrite_delta(self.uri, plan, sort_backend="duckdb", workers=2)
         self.assertTrue(all(item.skipped for item in rerun.partitions))
 
+    def test_cli_rewrite_table_delta_end_to_end(self):
+        before = self.DeltaTable(self.uri).to_pyarrow_table()
+        plan_path = Path(self.directory.name, "plan.json")
+        with redirect_stdout(io.StringIO()):
+            main(["fit", self.uri, str(plan_path), "--sample-files", "4",
+                  "--validation-files", "0"])
+
+        # Rewrite a single partition via --partitions KEY=VALUE.
+        first_out = io.StringIO()
+        with redirect_stdout(first_out):
+            main(["rewrite-table", self.uri, "--plan", str(plan_path),
+                  "--partitions", "region=eu west", "--target-file-size", "16KiB",
+                  "--workers", "2"])
+        self.assertIn("table: Delta Lake", first_out.getvalue())
+        self.assertIn("partitions: 1; rewritten=1 skipped=0", first_out.getvalue())
+        self.assertIn("version:", first_out.getvalue())
+
+        # Full table rewrite skips already-rewritten region=eu and rewrites the other 2.
+        second_out = io.StringIO()
+        with redirect_stdout(second_out):
+            main(["rewrite-table", self.uri, "--plan", str(plan_path),
+                  "--target-file-size", "16KiB"])
+        self.assertIn("partitions: 3; rewritten=2 skipped=1", second_out.getvalue())
+
+        # Data is preserved and every live file is sorted by the plan.
+        after = self.DeltaTable(self.uri).to_pyarrow_table()
+        self.assertTrue(_sorted(before).equals(_sorted(after)))
+        plan = RewritePlan.load(plan_path)
+        source = tables.from_delta(self.DeltaTable(self.uri))
+        for path in source.files:
+            piece = pq.read_table(path)
+            self.assertTrue(piece.equals(tables.sort_rows(piece, plan)))
+
+        # Passing a partition subdirectory is refused in favor of root + --partitions.
+        subdir = next(Path(self.uri).glob("region=eu*"))
+        with self.assertRaises(SystemExit) as raised, patch("sys.stderr", new_callable=io.StringIO) as err:
+            main(["rewrite-table", str(subdir), "--plan", str(plan_path)])
+        self.assertEqual(raised.exception.code, 1)
+        self.assertIn("--partitions", err.getvalue())
+
+    @unittest.skipUnless(HAS_DUCKDB, "duckdb is not installed")
+    def test_cli_rewrite_table_delta_duckdb_and_force(self):
+        plan_path = Path(self.directory.name, "plan.json")
+        _plan().save(plan_path)
+        with tempfile.TemporaryDirectory() as spill:
+            out = io.StringIO()
+            with redirect_stdout(out):
+                main(["rewrite-table", self.uri, "--plan", str(plan_path),
+                      "--sort-backend", "duckdb", "--temp-directory", spill,
+                      "--workers", "2", "--target-file-size", "16KiB",
+                      "--storage-option", "AWS_REGION=us-east-1"])
+            self.assertIn("partitions: 3; rewritten=3 skipped=0", out.getvalue())
+
+            # Rerun skips all; --force rewrites all.
+            rerun_out = io.StringIO()
+            with redirect_stdout(rerun_out):
+                main(["rewrite-table", self.uri, "--plan", str(plan_path)])
+            self.assertIn("partitions: 3; rewritten=0 skipped=3", rerun_out.getvalue())
+
+            force_out = io.StringIO()
+            with redirect_stdout(force_out):
+                main(["rewrite-table", self.uri, "--plan", str(plan_path), "--force"])
+            self.assertIn("partitions: 3; rewritten=3 skipped=0", force_out.getvalue())
+
     def test_rewrite_delta_column_mapping(self):
         cm_dir = Path(self.directory.name) / "cm_events"
         for seed in range(2):
@@ -555,6 +619,63 @@ class IcebergTests(unittest.TestCase):
         self.assertIn("oparq.tables.rewrite_iceberg(", text)
         self.assertIn("CALL spark_cat.system.rewrite_data_files(", text)
         self.assertIn("ALTER TABLE spark_cat.db.events WRITE ORDERED BY", text)
+
+    def test_cli_rewrite_table_iceberg_and_sort_order(self):
+        from pyiceberg.table.snapshots import Operation
+
+        warehouse = Path(self.directory.name)
+        plan_path = warehouse / "plan.json"
+        catalog_args = [
+            "--iceberg-catalog", "local",
+            "--catalog-property", f"uri=sqlite:///{warehouse}/catalog.db",
+            "--catalog-property", f"warehouse={warehouse.as_uri()}",
+        ]
+        before = self.table.scan().to_arrow()
+        snap_before = self.table.current_snapshot().snapshot_id
+        with redirect_stdout(io.StringIO()):
+            main(["fit", "db.events", str(plan_path), *catalog_args, "--validation-files", "0"])
+
+        # Metadata-only sort order update leaves data snapshot untouched.
+        sort_only = io.StringIO()
+        with redirect_stdout(sort_only):
+            main(["rewrite-table", "db.events", "--plan", str(plan_path),
+                  *catalog_args, "--sort-order-only"])
+        self.assertIn("table: Iceberg db.events", sort_only.getvalue())
+        self.assertIn("sort order:", sort_only.getvalue())
+        reloaded = self.catalog.load_table("db.events")
+        self.assertEqual(reloaded.current_snapshot().snapshot_id, snap_before)
+        plan = RewritePlan.load(plan_path)
+        self.assertEqual(
+            [reloaded.schema().find_field(f.source_id).name for f in reloaded.sort_order().fields],
+            list(plan.sort_keys),
+        )
+
+        # Rewrite a single partition via JSON --partitions, then the rest with --update-sort-order.
+        part_out = io.StringIO()
+        with redirect_stdout(part_out):
+            main(["rewrite-table", "db.events", "--plan", str(plan_path),
+                  *catalog_args, "--partitions", '{"region": "eu west"}',
+                  "--target-file-size", "512KiB", "--workers", "2"])
+        self.assertIn("partitions: 1; rewritten=1 skipped=0", part_out.getvalue())
+        self.assertIn("snapshot:", part_out.getvalue())
+
+        rest_out = io.StringIO()
+        with redirect_stdout(rest_out):
+            main(["rewrite-table", "db.events", "--plan", str(plan_path),
+                  *catalog_args, "--update-sort-order"])
+        self.assertIn("partitions: 3; rewritten=2 skipped=1", rest_out.getvalue())
+        self.assertIn("sort order:", rest_out.getvalue())
+
+        reloaded = self.catalog.load_table("db.events")
+        self.assertEqual(reloaded.current_snapshot().summary.operation, Operation.REPLACE)
+        after = reloaded.scan().to_arrow().cast(before.schema)
+        self.assertTrue(_sorted(before).equals(_sorted(after)))
+
+        # Directory path without --iceberg-catalog is refused cleanly.
+        with self.assertRaises(SystemExit) as raised, patch("sys.stderr", new_callable=io.StringIO) as err:
+            main(["rewrite-table", self.table.location(), "--plan", str(plan_path)])
+        self.assertEqual(raised.exception.code, 1)
+        self.assertIn("--iceberg-catalog", err.getvalue())
 
     def test_rewrite_iceberg_replace_snapshot_and_idempotency(self):
         from pyiceberg.table.snapshots import Operation
@@ -758,6 +879,11 @@ class HudiTests(unittest.TestCase):
         self.assertIn("table: Apache Hudi events_hudi", text)
         self.assertIn("2 live files", text)
         self.assertIn("CALL run_clustering(", text)
+
+        with self.assertRaises(SystemExit) as raised, patch("sys.stderr", new_callable=io.StringIO) as err:
+            main(["rewrite-table", str(self.root), "--plan", str(destination)])
+        self.assertEqual(raised.exception.code, 1)
+        self.assertIn("Apache Hudi", err.getvalue())
 
 
 @unittest.skipUnless(HAS_DELTA and HAS_ICEBERG, "deltalake, pyiceberg and sqlalchemy are needed")

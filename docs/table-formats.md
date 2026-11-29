@@ -118,6 +118,18 @@ result = tables.rewrite_iceberg(
 print(result.bytes_before, result.bytes_after, result.snapshot_id)
 ```
 
+Or from the command line:
+
+```bash
+oparq rewrite-table db.events --plan events-plan.json \
+  --iceberg-catalog prod --target-file-size 512MiB \
+  --sort-backend duckdb --workers 4 --update-sort-order
+
+# Metadata-only default sort order update (apply_iceberg_sort_order):
+oparq rewrite-table db.events --plan events-plan.json \
+  --iceberg-catalog prod --sort-order-only
+```
+
 A rerun skips partitions oparq already wrote with the same keys (`force=True`
 rewrites them). Concurrent appends are preserved; concurrent deletes or
 compactions of the same files abort that partition and clean up its newly
@@ -136,6 +148,14 @@ from oparq import tables
 result = tables.rewrite_delta("s3://bucket/events", plan, target_file_size="512MiB",
                               storage_options={"AWS_REGION": "eu-west-1"})
 print(result.bytes_before, result.bytes_after, result.version)
+```
+
+Or from the command line:
+
+```bash
+oparq rewrite-table s3://bucket/events --plan events-plan.json \
+  --target-file-size 512MiB --storage-option AWS_REGION=eu-west-1 \
+  --sort-backend duckdb --workers 4 --partitions day=2026-11-01
 ```
 
 For each partition, one at a time:
