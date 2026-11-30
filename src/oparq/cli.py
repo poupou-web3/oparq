@@ -436,12 +436,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="approximate output file size (default: 512MiB)",
     )
     table_exec.add_argument(
+        "--max-file-size", default=None, metavar="SIZE",
+        help="cap output file size: files close before a row group predicted to cross it "
+             "(default: 1.25 x --target-file-size)",
+    )
+    table_exec.add_argument(
         "--sort-backend", choices=("arrow", "duckdb"), default="arrow",
         help="sorting backend: arrow (in-memory, default) or duckdb (spills to disk)",
     )
     table_exec.add_argument(
         "--workers", type=_nonnegative_int, default=1,
         help="partitions rewritten concurrently: 0 one per CPU (default: 1)",
+    )
+    table_exec.add_argument(
+        "--memory-budget", default=None, metavar="SIZE",
+        help="bound on estimated in-flight decoded bytes when --workers > 1 "
+             "(default: 70%% of physical or container memory)",
     )
     table_exec.add_argument(
         "--force", action="store_true",
@@ -628,6 +638,8 @@ def _run_rewrite_table(parser: argparse.ArgumentParser, args: argparse.Namespace
             ("--allow-growth", args.allow_growth),
             ("--progress", args.progress),
             ("--on-delete-files", args.on_delete_files is not None),
+            ("--max-file-size", args.max_file_size is not None),
+            ("--memory-budget", args.memory_budget is not None),
         ):
             if active:
                 parser.error(f"{flag} cannot be used with --sort-order-only")
@@ -635,7 +647,7 @@ def _run_rewrite_table(parser: argparse.ArgumentParser, args: argparse.Namespace
     plan = RewritePlan.load(args.plan)
     partitions = _partitions(args.partitions)
     storage_options = _pairs(args.storage_option, "--storage-option")
-    workers = args.workers or (os.cpu_count() or 1)
+    workers = args.workers
     progress_cb = (
         (lambda item, done, total: _print_table_progress(item, done, total, dry_run=args.dry_run))
         if args.progress else None
@@ -657,6 +669,7 @@ def _run_rewrite_table(parser: argparse.ArgumentParser, args: argparse.Namespace
             plan,
             partitions=partitions,
             target_file_size=args.target_file_size,
+            max_file_size=args.max_file_size,
             compression=args.compression,
             compression_level=args.compression_level,
             row_group_size=args.row_group_size,
@@ -666,6 +679,7 @@ def _run_rewrite_table(parser: argparse.ArgumentParser, args: argparse.Namespace
             max_temp_directory_size=args.max_temp_directory_size,
             duckdb_threads=args.duckdb_threads,
             workers=workers,
+            memory_budget=args.memory_budget,
             max_attempts=args.max_attempts,
             force=args.force,
             allow_growth=args.allow_growth,
@@ -732,6 +746,7 @@ def _run_rewrite_table(parser: argparse.ArgumentParser, args: argparse.Namespace
         plan,
         partitions=partitions,
         target_file_size=args.target_file_size,
+        max_file_size=args.max_file_size,
         compression=args.compression,
         compression_level=args.compression_level,
         row_group_size=args.row_group_size,
@@ -742,6 +757,7 @@ def _run_rewrite_table(parser: argparse.ArgumentParser, args: argparse.Namespace
         max_temp_directory_size=args.max_temp_directory_size,
         duckdb_threads=args.duckdb_threads,
         workers=workers,
+        memory_budget=args.memory_budget,
         max_attempts=args.max_attempts,
         force=args.force,
         allow_growth=args.allow_growth,
