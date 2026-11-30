@@ -225,12 +225,16 @@ def validate_plan(
     records = []
     with tempfile.TemporaryDirectory(prefix="oparq-validate-") as directory:
         for index, (name, table) in enumerate(windows):
-            settings = {"compression": plan.compression, "compression_level": plan.compression_level,
-                        "row_group_size": row_group_size}
-            baseline = write(table, Path(directory) / f"{index}-none.parquet", algorithm="none",
-                             prefix=plan.prefix_keys, **settings)
-            ordered = write(table, Path(directory) / f"{index}-plan.parquet",
-                            plan=plan.for_table(table), **settings)
+            baseline = write(
+                table, Path(directory) / f"{index}-none.parquet", algorithm="none",
+                prefix=plan.prefix_keys, compression=plan.compression,
+                compression_level=plan.compression_level, row_group_size=row_group_size,
+            )
+            ordered = write(
+                table, Path(directory) / f"{index}-plan.parquet",
+                plan=plan.for_table(table), compression=plan.compression,
+                compression_level=plan.compression_level, row_group_size=row_group_size,
+            )
             records.append({
                 "path": name, "rows": table.num_rows,
                 "baseline_bytes": baseline.file_size, "plan_bytes": ordered.file_size,

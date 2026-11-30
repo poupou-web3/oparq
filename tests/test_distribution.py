@@ -52,13 +52,13 @@ class DistributionTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(contents)
         self.metadata = (
-            "Metadata-Version: 2.4\nName: oparq\nVersion: 0.3.0\n"
-            "Summary: Test fixture\n"
-            "Requires-Python: >=3.12\nRequires-Dist: pyarrow>=25.0.1\n"
-            "Requires-Dist: duckdb<2,>=1.5.6; extra == \"duckdb\"\n"
-            "Provides-Extra: duckdb\nLicense-Expression: MIT\n"
-            "Description-Content-Type: text/markdown\n\n"
-        ).encode() + (self.root / "README.md").read_bytes()
+            b"Metadata-Version: 2.4\nName: oparq\nVersion: 0.3.0\n"
+            b"Summary: Test fixture\n"
+            b"Requires-Python: >=3.12\nRequires-Dist: pyarrow>=25.0.1\n"
+            b"Requires-Dist: duckdb<2,>=1.5.6; extra == \"duckdb\"\n"
+            b"Provides-Extra: duckdb\nLicense-Expression: MIT\n"
+            b"Description-Content-Type: text/markdown\n\n"
+        ) + (self.root / "README.md").read_bytes()
         self.info = "oparq-0.3.0.dist-info"
         self.wheel_files = {
             **{"oparq/" + path.name: path.read_bytes() for path in (self.root / "src/oparq").iterdir()},

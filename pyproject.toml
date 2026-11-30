@@ -1,6 +1,6 @@
 [project]
 name = "oparq"
-version = "0.3.0"
+version = "0.4.0"
 description = "Reduce Parquet and S3/GCS bucket storage with compression-friendly row ordering"
 readme = "README.md"
 authors = [
@@ -11,7 +11,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 keywords = [
     "parquet", "compression", "pyarrow", "duckdb", "s3", "gcs",
-    "object-storage", "data-lake", "row-ordering", "delta-lake", "iceberg",
+    "object-storage", "data-lake", "row-ordering", "delta-lake", "iceberg", "hudi",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -65,3 +65,16 @@ module-name = "oparq"
 module-root = "src"
 source-include = []
 source-exclude = ["__pycache__", "*.pyc", "*.pyo", "/site", "/dist", "/build"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP"]
+ignore = ["E501", "B905"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+warn_unused_ignores = true

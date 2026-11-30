@@ -1,6 +1,6 @@
 # Python API reference
 
-This reference describes oparq 0.3.0. Inputs are `pyarrow.Table` or
+This reference describes oparq 0.4.0. Inputs are `pyarrow.Table` or
 `pyarrow.RecordBatch` unless a function accepts a file/dataset source.
 Paths can be local strings/`Path` objects or supported remote URIs.
 
@@ -87,14 +87,15 @@ usually differ from whole-file savings: use them to spot plans that do not
 generalize, not as a forecast. When the inventory has no more files than
 `sample_files`, nothing is held out and `validation` is empty.
 
-`source` may also be a Delta Lake or Iceberg table: its root or a directory
-inside it (path or URI), a `deltalake.DeltaTable`, a PyIceberg table, or an
-`oparq.tables.TableSource`. Only the current snapshot's files are sampled,
-columns take the table's current names, identity partition columns are not
-chosen, an unknown codec level falls back to the codec default, and the plan
-records the table in `RewritePlan.table`. `storage_options` go to delta-rs
-(or PyIceberg's FileIO for an Iceberg directory). See
-[Delta Lake and Iceberg tables](table-formats.md).
+`source` may also be a Delta Lake, Apache Iceberg, or Apache Hudi table:
+its root or a directory inside it (path or URI), a `deltalake.DeltaTable`,
+a PyIceberg table, or an `oparq.tables.TableSource`. Only the current
+snapshot's (or active timeline's) live files are sampled, columns take the
+table's current names, identity partition columns and Hudi `_hoodie_*`
+metadata columns are not chosen, an unknown codec level falls back to the
+codec default, and the plan records the table in `RewritePlan.table`.
+`storage_options` go to delta-rs (or PyIceberg's FileIO for an Iceberg
+directory). See [Delta Lake, Iceberg, and Hudi tables](table-formats.md).
 
 `sample_dataset(source, filesystem=None, sample_rows=250_000,
 sample_files=32, sample_method="row_groups", seed=0, storage_options=None)
@@ -117,7 +118,7 @@ strings.
   binds a `SortPlan` to the table's row count.
 - `plan.validation` holds the held-out check written by `fit_dataset`;
   plans saved before it existed load with an empty tuple.
-- `plan.table` records the Delta Lake or Iceberg table a plan was fitted on
+- `plan.table` records the Delta Lake, Iceberg, or Hudi table a plan was fitted on
   (format, location, identifier, catalog, snapshot, files and bytes fitted
   on, partition columns, compression note); `None` for plain Parquet.
 
@@ -224,26 +225,29 @@ Prefetched files are fetched whole, larger ones as concurrent 16 MiB ranges,
 and decoded from memory; their buffers count toward the live allocation the
 scheduler checks. A failed prefetch falls back to a direct read.
 
-## `oparq.tables`: Delta Lake and Iceberg maintenance
+## `oparq.tables`: Delta Lake, Iceberg, and Hudi maintenance
 
-Apply a plan fitted on a table with the table's own tools. Install
-`oparq[delta]` (delta-rs 1.6.4+) or `oparq[iceberg]` (PyIceberg 0.11+).
-See [Delta Lake and Iceberg tables](table-formats.md).
+Apply a plan fitted on a table with the table's own commit protocol or
+clustering commands. Install `oparq[delta]` (delta-rs 1.6.4+) or
+`oparq[iceberg]` (PyIceberg 0.11+); Apache Hudi timeline reading needs no
+extra dependency. See [Delta Lake, Iceberg, and Hudi tables](table-formats.md).
 
 | Function | Returns |
 | --- | --- |
-| `rewrite_delta(table, plan, *, partitions=None, target_file_size="512MiB", compression=None, compression_level=None, row_group_size=None, storage_options=None, filesystem=None, sort_backend="arrow", memory_limit="6GB", temp_directory=None, max_temp_directory_size="18GB", duckdb_threads=4, workers=1, max_attempts=5, force=False, allow_growth=False, dry_run=False, progress=None, shard=None)` | Sorts each partition's live files by the plan and commits the swap through delta-rs as `dataChange=false`, guarding against growth (`allow_growth=True` overrides), with `dry_run`, `progress`, and `shard="i/N"`; returns `DeltaRewriteResult` |
-| `rewrite_iceberg(table, plan, *, partitions=None, target_file_size="512MiB", compression=None, compression_level=None, row_group_size=None, sort_backend="arrow", memory_limit="6GB", temp_directory=None, max_temp_directory_size="18GB", duckdb_threads=4, workers=1, max_attempts=5, force=False, allow_growth=False, dry_run=False, progress=None, shard=None, update_sort_order=False, on_delete_files="skip")` | Sorts each partition's live Parquet files by the plan and commits atomic Iceberg `replace` snapshots via PyIceberg, guarding against growth (`allow_growth=True` overrides), with `dry_run`, `progress`, `shard="i/N"`, and `on_delete_files`; returns `IcebergRewriteResult` |
+| `rewrite_delta(table, plan, *, partitions=None, target_file_size="512MiB", max_file_size=None, compression=None, compression_level=None, row_group_size=None, storage_options=None, filesystem=None, sort_backend="arrow", memory_limit="6GB", temp_directory=None, max_temp_directory_size="18GB", duckdb_threads=4, workers=1, memory_budget=None, max_attempts=5, force=False, allow_growth=False, dry_run=False, progress=None, shard=None)` | Sorts each partition's live files (streaming via `_RollingWriter` with `max_file_size` and rebuilt page indexes/bloom filters) and commits the swap through delta-rs as `dataChange=false`, guarding against growth (`allow_growth=True` overrides), with `workers=0`, `memory_budget`, `dry_run`, `progress`, and `shard="i/N"`; returns `DeltaRewriteResult` |
+| `rewrite_iceberg(table, plan, *, partitions=None, target_file_size="512MiB", max_file_size=None, compression=None, compression_level=None, row_group_size=None, sort_backend="arrow", memory_limit="6GB", temp_directory=None, max_temp_directory_size="18GB", duckdb_threads=4, workers=1, memory_budget=None, max_attempts=5, force=False, allow_growth=False, dry_run=False, progress=None, shard=None, update_sort_order=False, on_delete_files="skip")` | Sorts each partition's live Parquet files (streaming via `_RollingWriter` with `max_file_size` and rebuilt page indexes/bloom filters) and commits atomic Iceberg `replace` snapshots via PyIceberg with partition-scoped manifest validation, guarding against growth (`allow_growth=True` overrides), with `workers=0`, `memory_budget`, `dry_run`, `progress`, `shard="i/N"`, and `on_delete_files`; returns `IcebergRewriteResult` |
 | `iceberg_rewrite_sql(plan, table=None, *, target_file_size=None, where=None, rewrite_all=True, partial_progress=True)` | Spark `CALL <catalog>.system.rewrite_data_files(...)` with the sort strategy |
 | `iceberg_write_order_sql(plan, table=None)` | Spark `ALTER TABLE ... WRITE ORDERED BY ...` |
 | `iceberg_sort_order(plan)` | The order string, e.g. `"a ASC NULLS LAST, b ASC NULLS LAST"` |
 | `apply_iceberg_sort_order(table, plan)` | Sets a PyIceberg table's sort order (metadata commit) |
 | `delta_optimize_sql(plan, table=None, *, where=None, limit=1)` | Spark `OPTIMIZE ... ZORDER BY (...)` |
 | `zorder_columns(plan, limit=1)` | Leading plan keys for a Z-order |
+| `hudi_clustering_sql(plan, table=None)` | Spark `CALL run_clustering(...)` for an Apache Hudi table |
+| `hudi_clustering_options(plan)` | Hudi clustering write options (`hoodie.clustering.plan.strategy.sort.columns`, etc.) |
 | `sort_rows(rows, plan)` | Rows in the plan's order, without requiring the training schema |
 | `table_commands(plan, *, table=None, target_file_size=None)` | Labelled, ready-to-run commands for the plan's table |
 | `open_table(source, *, filesystem=None, storage_options=None)` | `(TableSource, sub-path)`, or `None` for plain Parquet |
-| `from_delta(table)` / `from_iceberg(table)` | `TableSource`: the live files of one snapshot |
+| `from_delta(table)` / `from_iceberg(table)` / `from_hudi(root, ...)` | `TableSource`: the live files of one snapshot or active timeline |
 
 `table` in the SQL helpers is the name Spark uses (`catalog.namespace.table`
 for Iceberg); it defaults to the one recorded in `plan.table` when known.

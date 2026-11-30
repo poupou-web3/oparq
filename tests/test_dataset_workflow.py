@@ -447,12 +447,12 @@ class CompressionSizeGuardTests(unittest.TestCase):
                               ("smaller", b"small candidate")):
             destination = f"bucket/{name}.parquet"
             def stream_candidate(schema, batches, output, filesystem, plan,
-                                 settings, row_group_size, overwrite, options):
+                                 settings, row_group_size, overwrite, options, _payload=payload):
                 actual = pa.Table.from_batches(list(batches), schema=schema)
                 self.assertEqual(actual.to_pydict(), self.table.sort_by([("region", "ascending")]).to_pydict())
                 with open_output(output, filesystem) as stream:
-                    stream.write(payload)
-                return oparq.WriteResult(path=output, file_size=len(payload), plan=plan,
+                    stream.write(_payload)
+                return oparq.WriteResult(path=output, file_size=len(_payload), plan=plan,
                                          planning_seconds=0.0, sort_seconds=2.0, write_seconds=3.0)
             with self.subTest(candidate=name), patch("oparq.dataset._write_stream", side_effect=stream_candidate):
                 result = rewrite_file(self.source, destination, plan=self.plan, engine="duckdb",

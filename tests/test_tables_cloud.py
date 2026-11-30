@@ -208,7 +208,9 @@ class S3EmulatedIntegrationTests(unittest.TestCase):
                     break
             except OSError:
                 if cls.proc.poll() is not None:
-                    raise RuntimeError(f"moto.server exited early with code {cls.proc.returncode}")
+                    raise RuntimeError(
+                        f"moto.server exited early with code {cls.proc.returncode}"
+                    ) from None
                 time.sleep(0.05)
         else:
             cls.proc.terminate()

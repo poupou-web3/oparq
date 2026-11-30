@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import posixpath
 from collections.abc import Sequence
+from typing import Any
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -35,7 +35,7 @@ def _positive_int(value: str) -> int:
     return number
 
 
-def _partitions(values: Sequence[str]) -> list[dict[str, object]] | None:
+def _partitions(values: Sequence[str]) -> list[dict[str, Any]] | None:
     if not values:
         return None
     selections: list[dict[str, object]] = []
@@ -173,7 +173,7 @@ def _common(parser: argparse.ArgumentParser, *, select_algorithm: bool = True) -
     )
 
 
-def _plan_options(args: argparse.Namespace) -> dict[str, object]:
+def _plan_options(args: argparse.Namespace) -> dict[str, Any]:
     return {
         "algorithm": getattr(args, "algorithm", "auto"),
         "prefix": args.prefix,
@@ -191,8 +191,8 @@ def _plan_options(args: argparse.Namespace) -> dict[str, object]:
 
 
 def _comparison_settings(
-    source: str, manifest: dict[str, object] | None, compression: object, level: object,
-) -> tuple[dict[str, object], str | None]:
+    source: str, manifest: dict[str, Any] | None, compression: Any, level: Any,
+) -> tuple[dict[str, Any], str | None]:
     """Writer settings for read-only comparisons; never refuse an unknown source.
 
     Every compared order, including no sorting, is encoded with the returned
@@ -225,6 +225,7 @@ def _print_table_commands(plan: RewritePlan, spark_table: str | None,
     from .tables import table_commands
 
     info = plan.table
+    assert info is not None
     name = {"delta": "Delta Lake", "iceberg": "Iceberg", "hudi": "Apache Hudi"}[info["format"]]
     version = {"delta": "version", "iceberg": "snapshot", "hudi": "instant"}[info["format"]]
     print(f"table: {name} {info.get('identifier') or info['location']} "
@@ -241,7 +242,7 @@ def _print_table_commands(plan: RewritePlan, spark_table: str | None,
         print(f"\n# {label}\n{command}")
 
 
-def _print_progress(result: object, completed: int, total: int) -> None:
+def _print_progress(result: Any, completed: int, total: int) -> None:
     import sys
 
     print(f"[{completed}/{total}] {result.action} {_bytes(result.file_size)} {result.path}",
@@ -249,7 +250,7 @@ def _print_progress(result: object, completed: int, total: int) -> None:
 
 
 def _print_table_progress(
-    result: object, completed: int, total: int, *, dry_run: bool = False,
+    result: Any, completed: int, total: int, *, dry_run: bool = False,
 ) -> None:
     import sys
 
@@ -278,7 +279,7 @@ def _print_table_progress(
         )
 
 
-def _describe(settings: dict[str, object]) -> str:
+def _describe(settings: dict[str, Any]) -> str:
     import pyarrow as pa
 
     codec, level = settings["compression"], settings["compression_level"]
@@ -573,7 +574,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
 
 def _print_table_rewrite_summary(
-    label: str, partitions: Sequence[object], before: int, after: int,
+    label: str, partitions: Sequence[Any], before: int, after: int,
     *, version_label: str, version: int | None,
     shard: tuple[int, int] | None = None, dry_run: bool = False,
 ) -> None:
@@ -741,7 +742,7 @@ def _run_rewrite_table(parser: argparse.ArgumentParser, args: argparse.Namespace
                 f"pass the Delta table root ({root}) and use --partitions to rewrite a subset"
             )
 
-    result = rewrite_delta(
+    delta_result = rewrite_delta(
         args.source,
         plan,
         partitions=partitions,
@@ -766,14 +767,14 @@ def _run_rewrite_table(parser: argparse.ArgumentParser, args: argparse.Namespace
         shard=args.shard,
     )
     _print_table_rewrite_summary(
-        f"Delta Lake {result.location}",
-        result.partitions,
-        result.bytes_before,
-        result.bytes_after,
+        f"Delta Lake {delta_result.location}",
+        delta_result.partitions,
+        delta_result.bytes_before,
+        delta_result.bytes_after,
         version_label="version",
-        version=result.version,
-        shard=result.shard,
-        dry_run=result.dry_run,
+        version=delta_result.version,
+        shard=delta_result.shard,
+        dry_run=delta_result.dry_run,
     )
 
 
@@ -829,18 +830,18 @@ def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         settings, note = _comparison_settings(args.source, manifest, args.compression,
                                               args.compression_level)
         table = read_parquet(args.source)
-        result = plan_sort(table, trial_compression=settings["compression"],
-                           trial_compression_level=settings["compression_level"],
-                           **_plan_options(args))
+        sort_plan = plan_sort(table, trial_compression=settings["compression"],
+                              trial_compression_level=settings["compression_level"],
+                              **_plan_options(args))
         if args.json:
             trial = {**settings, "note": note}
-            print(json.dumps({**result.as_dict(), "trial_compression": trial}, indent=2))
+            print(json.dumps({**sort_plan.as_dict(), "trial_compression": trial}, indent=2))
             return
-        print(result.explain())
+        print(sort_plan.explain())
         print(f"trial codec: {_describe(settings)}" + (f" ({note})" if note else ""))
         print("\nselected column profiles:")
-        for name in result.sort_keys:
-            profile = result.profile(name)
+        for name in sort_plan.sort_keys:
+            profile = sort_plan.profile(name)
             print(
                 f"  {name:<30} bytes={_bytes(profile.byte_size):>10} "
                 f"sample_ndv={profile.sample_distinct:<10,} "
@@ -956,22 +957,22 @@ def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         )
         print(f"rows: {table.num_rows:,}")
         print(f"codec: {_describe(writer_settings)}" + (f" ({note})" if note else ""))
-        for result in results:
-            keys = ",".join(result.sort_keys) or "input order"
+        for item in results:
+            keys = ",".join(item.sort_keys) or "input order"
             detailed_sort = (
-                f"perm={result.permutation_seconds:6.2f}s "
-                f"gather={result.gathering_seconds:6.2f}s "
-                if result.permutation_seconds is not None
-                and result.gathering_seconds is not None
+                f"perm={item.permutation_seconds:6.2f}s "
+                f"gather={item.gathering_seconds:6.2f}s "
+                if item.permutation_seconds is not None
+                and item.gathering_seconds is not None
                 else ""
             )
             print(
-                f"{result.algorithm:<12} {_bytes(result.size_bytes):>10} "
-                f"{result.savings_fraction:+7.1%}  "
-                f"plan={result.planning_seconds:6.2f}s "
+                f"{item.algorithm:<12} {_bytes(item.size_bytes):>10} "
+                f"{item.savings_fraction:+7.1%}  "
+                f"plan={item.planning_seconds:6.2f}s "
                 f"{detailed_sort}"
-                f"sort={result.sort_seconds:6.2f}s "
-                f"write={result.write_seconds:6.2f}s  {keys}"
+                f"sort={item.sort_seconds:6.2f}s "
+                f"write={item.write_seconds:6.2f}s  {keys}"
             )
         return
 

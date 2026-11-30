@@ -5,8 +5,10 @@ tooling. PyArrow 16 is the oldest supported release; CI runs the suite
 against it, so use feature detection for newer PyArrow APIs.
 
 ```bash
-uv sync --extra duckdb --group release
+uv sync --extra duckdb --extra delta --extra iceberg --group tables-test --group release
 uv run python -m unittest discover -s tests -v
+uvx --from 'ruff>=0.11,<1' ruff check src tests scripts examples
+uvx --from 'mypy>=1.15,<3' mypy src/oparq
 uv build
 uv run python scripts/check_distribution.py
 ```
@@ -44,8 +46,10 @@ provenance and redistribution permission. Public bundles must not contain
 credentials, machine-local paths, spill files, or arbitrary workspace files.
 
 Before a public release, check the built artifacts and install the wheel in
-an isolated environment, with and without the DuckDB extra.
-Neither unit tests nor this repository's CI publishes to PyPI automatically.
+an isolated environment, with and without the optional extras.
+PR and `main` CI runs lint, typecheck, tests, and distribution checks without
+publishing; PyPI Trusted Publishing runs from `.github/workflows/publish.yml`
+when changes land on the `production` branch.
 
 ## Documentation and publication assets
 

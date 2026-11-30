@@ -316,13 +316,16 @@ def run_tasks(
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="oparq-rewrite") as executor:
         while pending or running:
             while not errors and pending and len(running) < workers:
-                for position, task in enumerate(pending):
-                    grant = admissible(task)
+                chosen: tuple[int, Task, int] | None = None
+                for idx, candidate in enumerate(pending):
+                    grant = admissible(candidate)
                     if grant is not None:
+                        chosen = (idx, candidate, grant)
                         break
-                else:
+                if chosen is None:
                     break
-                pending.pop(position)
+                pos, task, grant = chosen
+                pending.pop(pos)
                 with lock:
                     reserved[task.index] = grant
                 running[executor.submit(task.run, observer(task))] = task

@@ -213,6 +213,7 @@ class _RollingWriter:
     def _data_size(self, table: pa.Table) -> float:
         """Bytes the rows' pages add to a file (overheads excluded)."""
 
+        assert self._base is not None and self._per_group is not None
         return max(0.0, self._encode(table) - self._base - self._per_group)
 
     def _probe(self, group: pa.Table) -> float:
@@ -229,7 +230,8 @@ class _RollingWriter:
         """Size of the current file, if closed after adding a row group of
         ``rows`` rows whose pages take ``data_bytes``."""
 
-        written = self._stream.tell() if self._writer is not None else 0
+        assert self._base is not None and self._per_group is not None
+        written = self._stream.tell() if self._writer is not None and self._stream is not None else 0
         return (written + data_bytes + (self._current_groups + 1) * self._per_group + self._base
                 + self._current_bloom + self._bloom_bound(rows))
 
@@ -291,6 +293,7 @@ class _RollingWriter:
         self._current_bloom = 0
 
     def _close_file(self) -> None:
+        assert self._writer is not None and self._stream is not None and self._current is not None
         started = perf_counter()
         self._writer.close()
         self._stream.close()
@@ -348,6 +351,7 @@ class _RollingWriter:
         group = self._fit(group)
         if self._writer is None:
             self._open()
+        assert self._writer is not None and self._stream is not None
         before = self._stream.tell()
         started = perf_counter()
         self._writer.write_table(group, row_group_size=group.num_rows)
@@ -481,7 +485,7 @@ def rewrite_partitions(
                     and all((info := existing.get(item["path"])) is not None
                             and info.type == fs.FileType.File and info.size == item["size"]
                             for item in outputs))
-        if complete:
+        if complete and marker is not None:
             resumed[part.key] = _resumed(plan, part, marker)
         else:
             remaining.append(part)
@@ -554,8 +558,11 @@ def rewrite_partitions(
             if wanted_io and wanted_io > previous_io:
                 pa.set_io_thread_count(wanted_io)
             duckdb_reserve = int(parse_size(options.get("memory_limit", "6GB")) * 1.25)
+            def _make_runner(p: _Partition) -> Callable[[Callable[[pa.Table], None]], PartitionResult]:
+                return lambda observe: run(p, observe)
             tasks = []
             for index, part in enumerate(ordered):
+                assert part.schema is not None
                 kind = "copy" if part.copies_original else engine
                 stream_estimate = _streaming_estimate(part, group_rows)
                 fixed = (duckdb_reserve + stream_estimate if kind == "duckdb" and not part.streaming
@@ -563,8 +570,9 @@ def rewrite_partitions(
                 tasks.append(Task(
                     index=index, kind=kind, rows=part.rows, size=part.source_bytes,
                     schema_key=tuple((item.name, str(item.type)) for item in part.schema),
-                    run=(lambda observe, part=part: run(part, observe)), fixed_estimate=fixed,
+                    run=_make_runner(part), fixed_estimate=fixed,
                 ))
+            assert budget is not None
             run_tasks(tasks, workers=workers, budget=budget,
                       on_done=lambda task, result: finished(ordered[task.index], result))
     finally:
@@ -574,8 +582,8 @@ def rewrite_partitions(
             prefetcher.close()
     results = tuple(resumed[part.key] if part.key in resumed else produced[part.key]
                     for part in partitions)
-    files = tuple(item for result in results for item in result.outputs)
-    return DatasetRewriteResult(str(source), str(destination), files, removed_temporaries=removed,
+    output_files = tuple(item for result in results for item in result.outputs)
+    return DatasetRewriteResult(str(source), str(destination), output_files, removed_temporaries=removed,
                                 shard=shard, partitions=results)
 
 
@@ -642,6 +650,7 @@ def _prepare(part: _Partition, *, plan: RewritePlan, engine: str, preserved: boo
 def _publish_originals(part: _Partition, source_fs: fs.FileSystem, target_fs: fs.FileSystem,
                        store: Any, copy: Callable, note: str | None = None,
                        timings: dict[str, Any] | None = None) -> PartitionResult:
+    assert part.bound is not None
     outputs = [posixpath.join(part.dest_dir, posixpath.basename(path)) for path in part.files]
     if store is not None:
         store.record(part.key, {"state": "publishing", "outputs": outputs})
@@ -662,6 +671,7 @@ def _compact(part: _Partition, *, source_fs: fs.FileSystem, target_fs: fs.FileSy
              options: dict[str, Any], writer_keys: set[str], guard: bool, target_bytes: int,
              max_bytes: int, group_rows: int, store: Any, observe: Callable | None, prefetcher: Prefetcher | None,
              copy: Callable) -> PartitionResult:
+    assert part.bound is not None and part.schema is not None and part.settings is not None
     bound = part.bound
     settings = part.settings
     index_options = {key: value for key, value in
@@ -754,8 +764,12 @@ def _arrow_sorted(part: _Partition, source_fs: fs.FileSystem, schema: pa.Schema,
     if observe is not None:
         observe(table)
     started = perf_counter()
+    assert part.bound is not None
     permutation = plan_permutation(table, part.bound, sort_backend=options.get("sort_backend", "auto"))
     timings["permutation_seconds"] = perf_counter() - started
+    if permutation is None:
+        writer.write(table)
+        return
     gather_threads = options.get("gather_threads", 0)
     started = perf_counter()
     chunked = (ChunkedTableGather(table, gather_threads=gather_threads)
@@ -777,6 +791,7 @@ def _duckdb_sorted(part: _Partition, source_fs: fs.FileSystem, schema: pa.Schema
                    writer: _RollingWriter, options: dict[str, Any], buffers: Callable,
                    timings: dict[str, Any]) -> None:
     from .engines import duckdb_sorted_batches
+    assert part.bound is not None
 
     def inputs() -> Iterator[pa.RecordBatch]:
         for path in part.files:

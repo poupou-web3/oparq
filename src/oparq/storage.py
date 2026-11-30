@@ -15,7 +15,8 @@ from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 from urllib.parse import unquote, urlsplit
 
 import pyarrow as pa
@@ -517,7 +518,11 @@ def effective_compression_level(
             if supports_compression_level(codec)
         }
         return {name: level for name, level in levels.items() if level is not None} or None
-    return compression_level if supports_compression_level(compression) else None
+    if not supports_compression_level(compression):
+        return None
+    if isinstance(compression_level, Mapping):
+        return dict(compression_level)
+    return compression_level
 
 
 def _column_value(value: Any, column: str, *, default: Any = None) -> Any:
@@ -596,14 +601,14 @@ def inspect_compression(
                 level = None
                 if payload is not None and "compression_level" in payload:
                     declared = _column_value(payload.get("compression"), column)
-                    levels = payload["compression_level"]
+                    raw_levels = payload["compression_level"]
                     default_level = payload.get("default_compression_level")
                     level_present = (
-                        not isinstance(levels, Mapping) or column in levels
+                        not isinstance(raw_levels, Mapping) or column in raw_levels
                         or "default_compression_level" in payload
                     )
                     if declared is not None and _codec_name(declared) == codec and level_present:
-                        level = _column_value(levels, column, default=default_level)
+                        level = _column_value(raw_levels, column, default=default_level)
                         if level is None or (isinstance(level, int) and not isinstance(level, bool)):
                             known = True
                 observed_levels.setdefault(column, []).append((known, level, origin))
@@ -735,6 +740,7 @@ def comparison_compression(
             return resolve_compression(source, compression=codec, compression_level=level), note
         except ValueError as failure:
             error = error or failure
+    assert error is not None
     raise error
 
 
@@ -832,13 +838,19 @@ def compression_metadata(
         recorded_codec: str | dict[str, str] = codecs
         recorded_level: int | None | dict[str, int] = levels
     else:
-        recorded_codec = _codec_name(compression)
-        recorded_level = compression_level
-        if supports_compression_level(recorded_codec) and compression_level is None:
-            recorded_level = pa.Codec.default_compression_level(recorded_codec)
-    payload = {"version": 1, "compression": recorded_codec, "compression_level": recorded_level}
+        scalar_codec = _codec_name(compression)
+        recorded_codec = scalar_codec
+        recorded_level = (
+            dict(compression_level) if isinstance(compression_level, Mapping)
+            else compression_level
+        )
+        if supports_compression_level(scalar_codec) and compression_level is None:
+            recorded_level = pa.Codec.default_compression_level(scalar_codec)
+    payload: dict[str, Any] = {
+        "version": 1, "compression": recorded_codec, "compression_level": recorded_level,
+    }
     if not isinstance(compression, Mapping) and isinstance(compression_level, Mapping):
-        if supports_compression_level(recorded_codec):
+        if isinstance(recorded_codec, str) and supports_compression_level(recorded_codec):
             payload["default_compression_level"] = pa.Codec.default_compression_level(recorded_codec)
     return json.dumps(
         payload,
