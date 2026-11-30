@@ -135,8 +135,10 @@ wrote with the same keys unless `--force` is passed.
 | `--sort-order-only` | off | Update Iceberg sort order metadata only without rewriting files |
 | `--partitions SPEC` | all | Partition filter as `KEY=VALUE[,KEY=VALUE...]` or JSON object/list (repeatable); Iceberg values are coerced to each partition field's type |
 | `--target-file-size SIZE` | `512MiB` | Approximate output file size |
-| `--sort-backend arrow\|duckdb` | `arrow` | In-memory Arrow or spilling DuckDB sorting |
+| `--max-file-size SIZE` | `1.25×` target | Hard output file size cap (closes before a row group predicted to cross it) |
+| `--sort-backend arrow\|duckdb` | `arrow` | In-memory Arrow or spilling DuckDB sorting (streams directly to output files) |
 | `--workers N` | `1` | Partitions rewritten concurrently; `0` is one per CPU |
+| `--memory-budget SIZE` | 70% RAM | Bound on estimated in-flight decoded bytes when `--workers > 1` |
 | `--force` | off | Rewrite partitions even if oparq already wrote them with this plan |
 | `--allow-growth` | off | Commit rewritten partitions even when output bytes are not smaller than input bytes |
 | `--dry-run` | off | Preview affected partitions without writing files, committing, or updating sort order |

@@ -135,12 +135,18 @@ rewrites them). By default, a rewritten partition is committed only when its
 candidate files are strictly smaller than the files they replace; otherwise
 the candidate files are removed and the partition is skipped with
 `skip_reason="no_size_reduction"` (pass `allow_growth=True` to commit anyway).
-Pass `dry_run=True` to preview affected partitions without writing or
+Pass `max_file_size` (default `1.25×` `target_file_size`) to cap output file
+sizes, `dry_run=True` to preview affected partitions without writing or
 committing, `progress=fn` to receive `(partition_result, completed, total)` as
-each partition finishes, and `shard="i/N"` (or `(i, N)`) to split partitions
-disjointly across workers or machines. Concurrent appends are preserved;
-concurrent deletes or compactions of the same files abort that partition and
-clean up its newly written files. By default (`on_delete_files="skip"`),
+each partition finishes, `shard="i/N"` (or `(i, N)`) to split partitions
+disjointly across workers or machines, `workers=0` (one per CPU) or `workers > 1`
+with `memory_budget` (default 70% of RAM) to bound concurrent in-flight memory,
+and `sort_backend="duckdb"` to stream sorted batches directly to output files
+without buffering a full output file in memory. Source page indexes and bloom
+filters are rebuilt automatically. Commit validation and manifest rewrites are
+scoped to the rewritten partition's manifests rather than scanning the entire
+table. Concurrent appends are preserved; concurrent deletes or compactions of
+the same files abort that partition and clean up its newly written files. By default (`on_delete_files="skip"`),
 partitions with active position or equality delete files are skipped
 (`skip_reason="delete_files"`) while clean partitions are rewritten. Pass
 `on_delete_files="apply"` to rewrite partitions with position delete files
@@ -194,10 +200,13 @@ anyway). Pass `dry_run=True` to preview affected partitions without writing or
 committing, `progress=fn` to receive `(partition_result, completed, total)` as
 each partition finishes, and `shard="i/N"` (or `(i, N)`) to split partitions
 disjointly across workers or machines. `partitions=[{"day": "2026-11-01"}]`
-selects partitions by their logged values. Pass `sort_backend="duckdb"` (with
-optional `memory_limit`, `temp_directory` and `duckdb_threads`) to spill large
-partitions to disk instead of sorting in memory, and `workers > 1` to sort and
-write multiple partitions in parallel while serializing log commits. Tables
+selects partitions by their logged values. Pass `max_file_size` (default `1.25×` `target_file_size`) to cap output file
+sizes, `sort_backend="duckdb"` (with optional `memory_limit`, `temp_directory`
+and `duckdb_threads`) to spill large partitions to disk and stream sorted
+batches directly into output files, and `workers=0` (one per CPU) or
+`workers > 1` with `memory_budget` (default 70% of RAM) to rewrite partitions
+concurrently within a memory bound while serializing log commits. Source page
+indexes and bloom filters are rebuilt automatically. Tables
 with `columnMapping` (`name` or `id` mode) are supported with physical names
 and `PARQUET:field_id` preserved. Tables with deletion vectors, row tracking or
 Iceberg compatibility (UniForm) are refused, because delta-rs's
@@ -236,8 +245,11 @@ so there was nothing to apply.
 
 `fit_dataset` and `oparq fit` read Hudi's `.hoodie/` timeline directly (no
 extra dependency needed), sampling only live Parquet base files while ignoring
-rolled-back commits, replaced file groups, orphan files, and `_hoodie_*`
-metadata columns. Apply the learned plan with Hudi's clustering procedure or
+rolled-back commits (both JSON and Avro OCF `.rollback` instants with `null` or
+`deflate` codecs, or any codec when `fastavro` is installed; unreadable
+`.rollback` / `.replacecommit` instants raise `ValueError` rather than leaking
+stale files), replaced file groups, orphan files, and `_hoodie_*` metadata
+columns. Apply the learned plan with Hudi's clustering procedure or
 writer configuration:
 
 ```python

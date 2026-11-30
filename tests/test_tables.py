@@ -6,6 +6,7 @@ import datetime
 import importlib.util
 import io
 import json
+import os
 import random
 import tempfile
 import unittest
@@ -351,35 +352,37 @@ class DeltaTests(unittest.TestCase):
             _sorted(self.DeltaTable(uri).to_pyarrow_table())))
 
     def _with_concurrent(self, action):
-        from oparq import io as oparq_io
-
-        original = oparq_io.write
+        original = tables._write_sorted_partition
         done = []
 
-        def write(*args, **kwargs):
+        def write_partition(*args, **kwargs):
             result = original(*args, **kwargs)
             if not done:
                 done.append(True)
                 action()
             return result
 
-        return patch.object(oparq_io, "write", write)
+        return patch.object(tables, "_write_sorted_partition", write_partition), done
 
     def test_concurrent_append_is_kept(self):
         extra = _rows(20, 10, regions=("us",))
         before = self.DeltaTable(self.uri).to_pyarrow_table().num_rows
-        with self._with_concurrent(lambda: self.write_deltalake(
-                self.uri, extra, partition_by=["region"], mode="append")):
+        ctx, done = self._with_concurrent(lambda: self.write_deltalake(
+            self.uri, extra, partition_by=["region"], mode="append"))
+        with ctx:
             tables.rewrite_delta(self.uri, _plan(), partitions=[{"region": "us"}],
                                  compression="zstd", compression_level=1)
+        self.assertTrue(done)
         self.assertEqual(self.DeltaTable(self.uri).to_pyarrow_table().num_rows, before + 10)
 
     def test_concurrent_compaction_aborts_without_duplicates(self):
         before = self.DeltaTable(self.uri).to_pyarrow_table()
-        with self._with_concurrent(lambda: self.DeltaTable(self.uri).optimize.compact()):
+        ctx, done = self._with_concurrent(lambda: self.DeltaTable(self.uri).optimize.compact())
+        with ctx:
             with self.assertRaisesRegex(RuntimeError, "changed while it was rewritten"):
                 tables.rewrite_delta(self.uri, _plan(), partitions=[{"region": "us"}],
                                      compression="zstd", compression_level=1)
+        self.assertTrue(done)
         after = self.DeltaTable(self.uri).to_pyarrow_table()
         self.assertTrue(_sorted(before).equals(_sorted(after)))
         self.assertEqual(list(Path(self.uri).rglob("*-oparq.parquet")), [])
@@ -537,6 +540,111 @@ class DeltaTests(unittest.TestCase):
             with redirect_stdout(force_out):
                 main(["rewrite-table", self.uri, "--plan", str(plan_path), "--force"])
             self.assertIn("partitions: 3; rewritten=3 skipped=0", force_out.getvalue())
+
+
+    def test_rewrite_delta_rolling_writer_cap_and_indexes(self):
+        from oparq.storage import REBUILDS_BLOOM_FILTERS
+
+        with self.assertRaisesRegex(ValueError, "max_file_size"):
+            tables.rewrite_delta(
+                self.uri, _plan(), target_file_size="32KiB", max_file_size="16KiB",
+            )
+
+        # Build a Delta table whose source Parquet files have page indexes (and bloom filters when supported).
+        idx_dir = Path(self.directory.name) / "indexed_delta"
+        rows = _rows(11, 3000, regions=("us",))
+        self.write_deltalake(str(idx_dir), rows, partition_by=["region"], mode="append")
+        dt = self.DeltaTable(str(idx_dir))
+        writer_opts = {"compression": "zstd", "compression_level": 1, "write_page_index": True}
+        if REBUILDS_BLOOM_FILTERS:
+            writer_opts["bloom_filter_options"] = {"user_id": {"ndv": 64, "fpp": 0.01}}
+        for uri in dt.file_uris():
+            raw = pq.read_table(uri)
+            pq.write_table(raw, uri, row_group_size=500, **writer_opts)
+
+        # Verify DuckDB streams batches incrementally into _RollingWriter and preserves indexes.
+        if HAS_DUCKDB:
+            from oparq.compaction import _RollingWriter
+
+            write_calls = []
+            orig_write = _RollingWriter.write
+
+            def spy_write(writer_self, tbl):
+                write_calls.append(tbl.num_rows)
+                return orig_write(writer_self, tbl)
+
+            with patch.object(_RollingWriter, "write", spy_write):
+                res = tables.rewrite_delta(
+                    str(idx_dir), _plan(),
+                    sort_backend="duckdb", memory_limit="256MB",
+                    target_file_size="12KiB", max_file_size="16KiB",
+                    row_group_size=500, allow_growth=True,
+                    compression="zstd", compression_level=1,
+                )
+            self.assertGreater(len(write_calls), 0)
+            self.assertEqual(sum(write_calls), rows.num_rows)
+        else:
+            res = tables.rewrite_delta(
+                str(idx_dir), _plan(),
+                target_file_size="12KiB", max_file_size="16KiB",
+                row_group_size=500, allow_growth=True,
+                compression="zstd", compression_level=1,
+            )
+        self.assertFalse(res.partitions[0].skipped)
+        self.assertGreaterEqual(res.partitions[0].files_added, 2)
+        reloaded = self.DeltaTable(str(idx_dir))
+        self.assertTrue(_sorted(rows).equals(_sorted(reloaded.to_pyarrow_table())))
+        for uri in reloaded.file_uris():
+            size = Path(uri).stat().st_size
+            self.assertLessEqual(size, 16 * 1024)
+            meta = pq.read_metadata(uri)
+            cols = [meta.row_group(0).column(i) for i in range(meta.row_group(0).num_columns)]
+            self.assertTrue(any(
+                getattr(c, "has_column_index", False) or getattr(c, "has_offset_index", False)
+                for c in cols
+            ))
+            if REBUILDS_BLOOM_FILTERS:
+                user_col = next(c for c in cols if c.path_in_schema == "user_id")
+                self.assertIsNotNone(user_col.bloom_filter_offset)
+
+    def test_rewrite_delta_workers_zero_and_memory_budget(self):
+        with self.assertRaisesRegex(ValueError, "workers"):
+            tables.rewrite_delta(self.uri, _plan(), workers=-1)
+        with self.assertRaisesRegex(ValueError, "workers"):
+            tables.rewrite_delta(self.uri, _plan(), workers=True)
+        with self.assertRaisesRegex(ValueError, "invalid size"):
+            tables.rewrite_delta(self.uri, _plan(), memory_budget="not-a-size")
+
+        observed_budgets = []
+        orig_run_tasks = tables.run_tasks
+
+        def spy_run_tasks(tasks, *, workers, budget, **kwargs):
+            observed_budgets.append((workers, budget))
+            return orig_run_tasks(tasks, workers=workers, budget=budget, **kwargs)
+
+        with patch.object(tables, "run_tasks", spy_run_tasks):
+            res = tables.rewrite_delta(
+                self.uri, _plan(), workers=0, memory_budget="512MiB",
+                compression="zstd", compression_level=1,
+            )
+        self.assertEqual(len(res.partitions), 3)
+        self.assertTrue(all(not item.skipped for item in res.partitions))
+        if (os.cpu_count() or 1) > 1:
+            self.assertEqual(len(observed_budgets), 1)
+            self.assertEqual(observed_budgets[0][1], 512 * 1024 * 1024)
+
+        # CLI accepts --workers 0, --max-file-size, and --memory-budget.
+        plan_path = Path(self.directory.name, "p2-delta-plan.json")
+        _plan().save(plan_path, overwrite=True)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            main([
+                "rewrite-table", self.uri, "--plan", str(plan_path),
+                "--workers", "0", "--target-file-size", "32KiB",
+                "--max-file-size", "48KiB", "--memory-budget", "512MiB",
+                "--force", "--allow-growth",
+            ])
+        self.assertIn("partitions: 3; rewritten=3 skipped=0", out.getvalue())
 
     def test_rewrite_delta_column_mapping(self):
         cm_dir = Path(self.directory.name) / "cm_events"
@@ -896,7 +1004,7 @@ class IcebergTests(unittest.TestCase):
             ["region", "user_id", "state", "url", "amount"]
         )
         extra = extra.append_column("note", pa.array(["extra"] * extra.num_rows))
-        original_write = oparq_io.write
+        original_write = tables._write_sorted_partition
         done = []
 
         def concurrent_append(*args, **kwargs):
@@ -906,8 +1014,9 @@ class IcebergTests(unittest.TestCase):
                 self.catalog.load_table("db.events").append(extra)
             return res
 
-        with patch.object(oparq_io, "write", concurrent_append):
+        with patch.object(tables, "_write_sorted_partition", concurrent_append):
             tables.rewrite_iceberg(self.table, plan, partitions=[{"region": "us"}])
+        self.assertTrue(done)
         reloaded = self.catalog.load_table("db.events")
         self.assertEqual(reloaded.scan().to_arrow().num_rows, before + 12)
 
@@ -1182,11 +1291,9 @@ class IcebergTests(unittest.TestCase):
         self.assertEqual(eq_by_region["us"].skip_reason, "equality_delete_files")
 
     def test_rewrite_iceberg_concurrent_delete_aborts_partition(self):
-        from oparq import io as oparq_io
-
         plan = oparq.fit_dataset(self.table, validation_files=0)
         us_tasks = [t for t in self.table.scan().plan_files() if t.file.partition[0] == "us"]
-        original_write = oparq_io.write
+        original_write = tables._write_sorted_partition
         done = []
 
         def concurrent_delete(*args, **kwargs):
@@ -1198,9 +1305,222 @@ class IcebergTests(unittest.TestCase):
                 )
             return res
 
-        with patch.object(oparq_io, "write", concurrent_delete):
+        with patch.object(tables, "_write_sorted_partition", concurrent_delete):
             with self.assertRaisesRegex(RuntimeError, "gained delete files"):
                 tables.rewrite_iceberg(self.table, plan, partitions=[{"region": "us"}])
+        self.assertTrue(done)
+
+
+    def test_rewrite_iceberg_rolling_writer_cap_and_indexes(self):
+        from oparq.storage import REBUILDS_BLOOM_FILTERS
+
+        plan = oparq.fit_dataset(self.table, validation_files=0)
+        with self.assertRaisesRegex(ValueError, "max_file_size"):
+            tables.rewrite_iceberg(
+                self.table, plan, target_file_size="32KiB", max_file_size="16KiB",
+            )
+
+        # Inject page indexes (and bloom filter on renamed column `account` <- `user_id`)
+        # into one partition's existing data files before rewriting.
+        us_files = [
+            Path(t.file.file_path.removeprefix("file://"))
+            for t in self.table.scan().plan_files()
+            if t.file.partition[0] == "us"
+        ]
+        writer_opts = {"compression": "zstd", "compression_level": 1, "write_page_index": True}
+        for path in us_files:
+            raw = pq.read_table(path)
+            opts = dict(writer_opts)
+            if REBUILDS_BLOOM_FILTERS:
+                col_name = "status" if "status" in raw.column_names else "state"
+                opts["bloom_filter_options"] = {col_name: {"ndv": 64, "fpp": 0.01}}
+            pq.write_table(raw, path, row_group_size=400, **opts)
+
+        res = tables.rewrite_iceberg(
+            self.table, plan,
+            partitions=[{"region": "us"}],
+            sort_backend="duckdb" if HAS_DUCKDB else "arrow",
+            memory_limit="256MB",
+            target_file_size="10KiB", max_file_size="16KiB",
+            row_group_size=400, allow_growth=True,
+        )
+        self.assertEqual(len(res.partitions), 1)
+        self.assertFalse(res.partitions[0].skipped)
+        self.assertGreaterEqual(res.partitions[0].files_added, 2)
+
+        reloaded = self.catalog.load_table("db.events")
+        new_us = [
+            Path(t.file.file_path.removeprefix("file://"))
+            for t in reloaded.scan().plan_files()
+            if t.file.partition[0] == "us"
+        ]
+        for path in new_us:
+            self.assertLessEqual(path.stat().st_size, 16 * 1024)
+            meta = pq.read_metadata(path)
+            cols = [meta.row_group(0).column(i) for i in range(meta.row_group(0).num_columns)]
+            self.assertTrue(any(
+                getattr(c, "has_column_index", False) or getattr(c, "has_offset_index", False)
+                for c in cols
+            ))
+            if REBUILDS_BLOOM_FILTERS:
+                state_col = next(c for c in cols if c.path_in_schema == "state")
+                self.assertIsNotNone(state_col.bloom_filter_offset)
+
+    def test_rewrite_iceberg_workers_zero_and_memory_budget(self):
+        plan = oparq.fit_dataset(self.table, validation_files=0)
+        with self.assertRaisesRegex(ValueError, "workers"):
+            tables.rewrite_iceberg(self.table, plan, workers=-1)
+        with self.assertRaisesRegex(ValueError, "invalid size"):
+            tables.rewrite_iceberg(self.table, plan, memory_budget="bogus")
+
+        observed = []
+        orig_run_tasks = tables.run_tasks
+
+        def spy_run_tasks(tasks, *, workers, budget, **kwargs):
+            observed.append((workers, budget))
+            return orig_run_tasks(tasks, workers=workers, budget=budget, **kwargs)
+
+        with patch.object(tables, "run_tasks", spy_run_tasks):
+            res = tables.rewrite_iceberg(
+                self.table, plan, workers=0, memory_budget="512MiB",
+            )
+        self.assertEqual(len(res.partitions), 3)
+        self.assertTrue(all(not item.skipped for item in res.partitions))
+        if (os.cpu_count() or 1) > 1:
+            self.assertEqual(len(observed), 1)
+            self.assertEqual(observed[0][1], 512 * 1024 * 1024)
+
+    def test_rewrite_iceberg_commit_validation_scoped_to_partition(self):
+        from pyiceberg.manifest import ManifestFile
+        from pyiceberg.partitioning import PartitionField, PartitionSpec
+        from pyiceberg.schema import Schema
+        from pyiceberg.transforms import DayTransform, IdentityTransform
+        from pyiceberg.types import DateType, DoubleType, LongType, NestedField, StringType
+
+        schema = Schema(
+            NestedField(1, "region", StringType()),
+            NestedField(2, "user_id", LongType()),
+            NestedField(3, "status", StringType()),
+            NestedField(4, "url", StringType()),
+            NestedField(5, "amount", DoubleType()),
+        )
+        spec = PartitionSpec(PartitionField(1, 1000, IdentityTransform(), "region"))
+        tbl = self.catalog.create_table(
+            "db.scoped", schema=schema, partition_spec=spec,
+            properties={"write.parquet.compression-level": "1"},
+        )
+        # Append each region in separate commits so each region has its own ManifestFile.
+        for seed, region in enumerate(("us", "eu", "ap")):
+            for sub in range(2):
+                tbl.append(_rows(seed * 10 + sub, 400, regions=(region,)))
+
+        plan = oparq.fit_dataset(tbl, validation_files=0)
+        snap = tbl.current_snapshot()
+        all_manifests = snap.manifests(tbl.io)
+        # Identify manifests that only hold 'eu' or 'ap' data.
+        non_us_manifests = set()
+        for m in all_manifests:
+            entries = m.fetch_manifest_entry(tbl.io, discard_deleted=True)
+            regions = {e.data_file.partition[0] for e in entries}
+            if "us" not in regions:
+                non_us_manifests.add(m.manifest_path)
+        self.assertGreaterEqual(len(non_us_manifests), 2)
+
+        # Spy on ManifestFile.fetch_manifest_entry AFTER the initial scan (during commit).
+        opened_during_commit = []
+        orig_fetch = ManifestFile.fetch_manifest_entry
+        in_commit = [False]
+        orig_write = tables._write_sorted_partition
+
+        def track_write(*args, **kwargs):
+            res = orig_write(*args, **kwargs)
+            in_commit[0] = True
+            return res
+
+        def spy_fetch(manifest_self, *args, **kwargs):
+            if in_commit[0]:
+                opened_during_commit.append(manifest_self.manifest_path)
+            return orig_fetch(manifest_self, *args, **kwargs)
+
+        with patch.object(tables, "_write_sorted_partition", track_write),              patch.object(ManifestFile, "fetch_manifest_entry", spy_fetch):
+            res = tables.rewrite_iceberg(tbl, plan, partitions=[{"region": "us"}])
+        self.assertTrue(in_commit[0])
+        self.assertFalse(res.partitions[0].skipped)
+        self.assertTrue(opened_during_commit)
+        self.assertEqual(set(opened_during_commit) & non_us_manifests, set())
+
+        # Also verify non-identity DayTransform partition scoping.
+        day_schema = Schema(
+            NestedField(1, "day", DateType()),
+            NestedField(2, "user_id", LongType()),
+            NestedField(3, "status", StringType()),
+            NestedField(4, "url", StringType()),
+            NestedField(5, "amount", DoubleType()),
+        )
+        day_spec = PartitionSpec(PartitionField(1, 1000, DayTransform(), "event_day"))
+        dtbl = self.catalog.create_table(
+            "db.scoped_day", schema=day_schema, partition_spec=day_spec,
+            properties={"write.parquet.compression-level": "1"},
+        )
+        from pyiceberg.io.pyarrow import schema_to_pyarrow
+        from pyiceberg.typedef import Record
+
+        day_arrow_schema = schema_to_pyarrow(dtbl.schema(), include_field_ids=True)
+        days = (datetime.date(2026, 1, 1), datetime.date(2026, 1, 2), datetime.date(2026, 1, 3))
+        for seed, d in enumerate(days):
+            day_int = (d - datetime.date(1970, 1, 1)).days
+            for sub in range(2):
+                base = _rows(seed * 10 + sub, 300, regions=("us",))
+                batch = pa.table({
+                    "day": pa.array([d] * base.num_rows, type=pa.date32()),
+                    "user_id": base["user_id"],
+                    "status": base["status"],
+                    "url": base["url"],
+                    "amount": base["amount"],
+                }, schema=day_arrow_schema)
+                fp = Path(dtbl.location().removeprefix("file://")) / "data" / f"day-{seed}-{sub}.parquet"
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                pq.write_table(batch, fp, compression="zstd", compression_level=1)
+                df = tables._iceberg_data_file(
+                    dtbl.io, dtbl.metadata, fp.as_uri(),
+                    spec_id=dtbl.spec().spec_id, partition_record=Record(day_int),
+                )
+                with dtbl.transaction() as tx:
+                    with tx.update_snapshot().fast_append() as appender:
+                        appender.append_data_file(df)
+        dplan = oparq.fit_dataset(dtbl, validation_files=0)
+        before_d = dtbl.scan().to_arrow()
+        day0_int = (days[0] - datetime.date(1970, 1, 1)).days
+        non_day0 = {
+            m.manifest_path
+            for m in dtbl.current_snapshot().manifests(dtbl.io)
+            if day0_int not in {e.data_file.partition[0] for e in m.fetch_manifest_entry(dtbl.io, discard_deleted=True)}
+        }
+        self.assertGreaterEqual(len(non_day0), 2)
+        opened_day = []
+        in_commit_d = [False]
+
+        def track_write_d(*args, **kwargs):
+            res = orig_write(*args, **kwargs)
+            in_commit_d[0] = True
+            return res
+
+        def spy_fetch_d(manifest_self, *args, **kwargs):
+            if in_commit_d[0]:
+                opened_day.append(manifest_self.manifest_path)
+            return orig_fetch(manifest_self, *args, **kwargs)
+
+        with patch.object(tables, "_write_sorted_partition", track_write_d), \
+             patch.object(ManifestFile, "fetch_manifest_entry", spy_fetch_d):
+            dres = tables.rewrite_iceberg(
+                dtbl, dplan, partitions=[{"event_day": "2026-01-01"}], allow_growth=True,
+            )
+        self.assertTrue(in_commit_d[0])
+        self.assertEqual(len(dres.partitions), 1)
+        self.assertFalse(dres.partitions[0].skipped)
+        self.assertEqual(set(opened_day) & non_day0, set())
+        after_d = self.catalog.load_table("db.scoped_day").scan().to_arrow().cast(before_d.schema)
+        self.assertTrue(_sorted(before_d).equals(_sorted(after_d)))
 
     def test_rewrite_iceberg_partition_evolution(self):
         from pyiceberg.schema import Schema
@@ -1522,6 +1842,176 @@ class HudiTests(unittest.TestCase):
                          ",".join(plan.sort_keys))
         cmds = tables.table_commands(plan)
         self.assertTrue(any("CALL run_clustering(" in cmd for cmd in cmds.values()))
+
+
+    def _encode_avro_ocf(self, schema: dict, records: list[dict], *, codec: str = "null") -> bytes:
+        import struct
+        import zlib
+
+        def zigzag(n: int) -> bytes:
+            u = (n << 1) ^ (n >> 63)
+            out = bytearray()
+            while True:
+                b = u & 0x7F
+                u >>= 7
+                if u:
+                    out.append(b | 0x80)
+                else:
+                    out.append(b)
+                    return bytes(out)
+
+        def enc_bytes(data: bytes) -> bytes:
+            return zigzag(len(data)) + data
+
+        def enc_str(text: str) -> bytes:
+            return enc_bytes(text.encode("utf-8"))
+
+        def enc_datum(node, value) -> bytes:
+            if isinstance(node, list):
+                if value is None:
+                    return zigzag(node.index("null"))
+                for idx, branch in enumerate(node):
+                    if branch != "null":
+                        return zigzag(idx) + enc_datum(branch, value)
+            if isinstance(node, str):
+                if node == "null":
+                    return b""
+                if node == "string":
+                    return enc_str(value)
+                if node in ("int", "long"):
+                    return zigzag(value)
+                if node == "boolean":
+                    return b"\x01" if value else b"\x00"
+            if isinstance(node, dict):
+                kind = node["type"]
+                if kind == "record":
+                    return b"".join(enc_datum(f["type"], value[f["name"]]) for f in node["fields"])
+                if kind == "array":
+                    if not value:
+                        return zigzag(0)
+                    return zigzag(len(value)) + b"".join(enc_datum(node["items"], v) for v in value) + zigzag(0)
+                if kind == "map":
+                    if not value:
+                        return zigzag(0)
+                    return zigzag(len(value)) + b"".join(
+                        enc_str(k) + enc_datum(node["values"], v) for k, v in value.items()
+                    ) + zigzag(0)
+            raise AssertionError(f"unsupported test Avro node: {node}")
+
+        sync = b"0123456789abcdef"
+        meta = {
+            "avro.schema": json.dumps(schema).encode("utf-8"),
+            "avro.codec": codec.encode("utf-8"),
+        }
+        header = (
+            b"Obj\x01"
+            + zigzag(len(meta))
+            + b"".join(enc_str(k) + enc_bytes(v) for k, v in meta.items())
+            + zigzag(0)
+            + sync
+        )
+        body = b"".join(enc_datum(schema, rec) for rec in records)
+        if codec == "deflate":
+            comp = zlib.compressobj(level=6, wbits=-zlib.MAX_WBITS)
+            block = comp.compress(body) + comp.flush()
+        else:
+            block = body
+        return header + zigzag(len(records)) + zigzag(len(block)) + block + sync
+
+    def test_from_hudi_avro_rollback_and_fail_loudly(self):
+        schema = {
+            "type": "record",
+            "name": "HoodieRollbackMetadata",
+            "namespace": "org.apache.hudi.avro.model",
+            "fields": [
+                {"name": "startRollbackTime", "type": "string"},
+                {"name": "totalFilesDeleted", "type": "int"},
+                {"name": "commitsRollback", "type": {"type": "array", "items": "string"}},
+                {
+                    "name": "instantsRollback",
+                    "type": ["null", {
+                        "type": "array",
+                        "items": {
+                            "type": "record",
+                            "name": "HoodieInstantInfo",
+                            "fields": [
+                                {"name": "commitTime", "type": "string"},
+                                {"name": "action", "type": "string"},
+                            ],
+                        },
+                    }],
+                },
+            ],
+        }
+        hoodie = self.root / ".hoodie"
+        # Replace the JSON rollback with Avro OCF (null codec) and add a second deflate rollback.
+        (hoodie / "20260101000130.rollback").write_bytes(
+            self._encode_avro_ocf(
+                schema,
+                [{
+                    "startRollbackTime": "20260101000130",
+                    "totalFilesDeleted": 1,
+                    "commitsRollback": ["20260101000100"],
+                    "instantsRollback": None,
+                }],
+                codec="null",
+            )
+        )
+        p_bad2 = "region=eu/fg_bad2_20260101000250.parquet"
+        bad2_tbl = _rows(88, 300, regions=("eu",))
+        full_bad2 = self.root / p_bad2
+        full_bad2.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(bad2_tbl, full_bad2, compression="zstd")
+        (hoodie / "20260101000250.commit").write_text(json.dumps({
+            "partitionToWriteStats": {
+                "region=eu": [{"fileId": "fg_bad2", "path": p_bad2,
+                               "fileSizeInBytes": full_bad2.stat().st_size}],
+            }
+        }), encoding="utf-8")
+        (hoodie / "20260101000260.rollback").write_bytes(
+            self._encode_avro_ocf(
+                schema,
+                [{
+                    "startRollbackTime": "20260101000260",
+                    "totalFilesDeleted": 1,
+                    "commitsRollback": [],
+                    "instantsRollback": [{"commitTime": "20260101000250", "action": "commit"}],
+                }],
+                codec="deflate",
+            )
+        )
+
+        source = tables.from_hudi(self.root)
+        basenames = sorted(Path(p).name for p in source.files)
+        self.assertEqual(basenames, ["fg2_20260101000000.parquet", "fg3_20260101000200.parquet"])
+
+        # Unsupported Avro codec fails loudly instead of silently leaking rolled-back files.
+        (hoodie / "20260101000260.rollback").write_bytes(
+            self._encode_avro_ocf(
+                schema,
+                [{
+                    "startRollbackTime": "20260101000260",
+                    "totalFilesDeleted": 1,
+                    "commitsRollback": ["20260101000250"],
+                    "instantsRollback": None,
+                }],
+                codec="snappy",
+            )
+        )
+        with patch.dict("sys.modules", {"fastavro": None}):
+            with self.assertRaisesRegex(ValueError, "snappy|fastavro"):
+                tables.from_hudi(self.root)
+
+        # Corrupt binary .rollback also fails loudly.
+        (hoodie / "20260101000260.rollback").write_bytes(b"\xff\xfe\xfdcorrupt-rollback")
+        with self.assertRaisesRegex(ValueError, "cannot decode Hudi rollback"):
+            tables.from_hudi(self.root)
+
+        # Corrupt .replacecommit fails loudly too.
+        (hoodie / "20260101000260.rollback").unlink()
+        (hoodie / "20260101000200.replacecommit").write_bytes(b"\xff\xfe\xfdcorrupt-replace")
+        with self.assertRaisesRegex(ValueError, "cannot decode Hudi replacecommit"):
+            tables.from_hudi(self.root)
 
     def test_cli_fit_hudi(self):
         destination = Path(self.directory.name) / "hudi-plan.json"

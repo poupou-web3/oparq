@@ -139,7 +139,9 @@ class _RollingWriter:
     def __init__(self, filesystem: fs.FileSystem, directory: str, schema: pa.Schema,
                  writer_options: dict[str, Any], *, target_bytes: int, total_rows: int,
                  group_rows: int, max_bytes: int | None = None,
-                 prior_bytes_per_row: float | None = None) -> None:
+                 prior_bytes_per_row: float | None = None,
+                 make_target: Callable[[int], str] | None = None,
+                 on_group: Callable[[int, pa.Table], None] | None = None) -> None:
         self.filesystem = filesystem
         self.directory = directory
         self.schema = schema
@@ -151,6 +153,8 @@ class _RollingWriter:
         self.total_rows = total_rows
         self.group_rows = group_rows
         self.prior_bytes_per_row = prior_bytes_per_row
+        self._make_target = make_target
+        self._on_group = on_group
         self.reduced_group_rows: int | None = None
         # Row groups are never shrunk or split below this many rows.
         self._min_group_rows = max(1, min(group_rows, MIN_GROUP_ROWS))
@@ -268,10 +272,16 @@ class _RollingWriter:
         return head
 
     def _open(self) -> None:
-        final = posixpath.join(self.directory, OUTPUT_NAME.format(index=len(self.files)))
+        if self._make_target is not None:
+            final = self._make_target(len(self.files))
+            parent = posixpath.dirname(final)
+        else:
+            final = posixpath.join(self.directory, OUTPUT_NAME.format(index=len(self.files)))
+            parent = self.directory
         temporary = hidden_sibling(final, f"oparq-{uuid.uuid4().hex}.tmp")
         started = perf_counter()
-        self.filesystem.create_dir(self.directory, recursive=True)
+        if parent:
+            self.filesystem.create_dir(parent, recursive=True)
         self._stream = self.filesystem.open_output_stream(temporary)
         self._writer = pq.ParquetWriter(self._stream, self.schema, **self.writer_options)
         self.write_seconds += perf_counter() - started
@@ -342,6 +352,8 @@ class _RollingWriter:
         started = perf_counter()
         self._writer.write_table(group, row_group_size=group.num_rows)
         self.write_seconds += perf_counter() - started
+        if self._on_group is not None:
+            self._on_group(len(self.files), group)
         self._current_rows += group.num_rows
         self._current_groups += 1
         self._current_bloom += self._bloom_bound(group.num_rows)
@@ -349,7 +361,7 @@ class _RollingWriter:
         current_bytes = self._stream.tell()
         self._recent = (self._recent + [(current_bytes - before) / group.num_rows])[-RECENT_GROUPS:]
         unwritten = self.total_rows - self.written_rows
-        if not unwritten:
+        if unwritten <= 0:
             return
         # Target: close at the boundary nearest this file's share.
         next_rows = min(self._next_group_rows(), unwritten)
