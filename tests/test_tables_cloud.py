@@ -1,4 +1,4 @@
-"""Iceberg REST catalog and opt-in live S3/GCS cloud table integration tests."""
+"""Iceberg REST catalog, S3-emulated, and opt-in live S3/GCS cloud table integration tests."""
 
 from __future__ import annotations
 
@@ -6,8 +6,12 @@ import importlib.util
 import json
 import os
 import random
+import socket
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,11 +21,13 @@ from urllib.parse import unquote, urlsplit
 import pyarrow as pa
 
 import oparq
-from oparq import tables
+from oparq import storage, tables
 
 HAS_DELTA = importlib.util.find_spec("deltalake") is not None
 HAS_ICEBERG = (importlib.util.find_spec("pyiceberg") is not None
                and importlib.util.find_spec("sqlalchemy") is not None)
+HAS_MOTO = (importlib.util.find_spec("moto") is not None
+            and importlib.util.find_spec("boto3") is not None)
 
 
 def _sample_rows(seed: int, rows: int = 1200) -> pa.Table:
@@ -172,6 +178,192 @@ class IcebergRestCatalogIntegrationTests(unittest.TestCase):
 
         rerun = tables.rewrite_iceberg(reloaded, plan)
         self.assertTrue(all(item.skipped for item in rerun.partitions))
+
+
+@unittest.skipUnless(HAS_MOTO, "moto[server] and boto3 are not installed")
+class S3EmulatedIntegrationTests(unittest.TestCase):
+    """Ephemeral S3-compatible server tests (Moto) running on every PR without live credentials."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import boto3
+
+        os.environ.setdefault("AWS_EC2_METADATA_DISABLED", "true")
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            cls.port = sock.getsockname()[1]
+        cls.host = "127.0.0.1"
+        cls.endpoint = f"http://{cls.host}:{cls.port}"
+        # Run Moto in a subprocess so Rust object_store calls (deltalake) do not
+        # contend with Moto's HTTP handler on the Python GIL.
+        cls.proc = subprocess.Popen(
+            [sys.executable, "-m", "moto.server", "-H", cls.host, "-p", str(cls.port)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection((cls.host, cls.port), timeout=0.2):
+                    break
+            except OSError:
+                if cls.proc.poll() is not None:
+                    raise RuntimeError(f"moto.server exited early with code {cls.proc.returncode}")
+                time.sleep(0.05)
+        else:
+            cls.proc.terminate()
+            raise RuntimeError("timed out waiting for moto.server to start")
+        cls.bucket = "oparq-ci-bucket"
+        cls.s3 = boto3.client(
+            "s3",
+            endpoint_url=cls.endpoint,
+            aws_access_key_id="testing",
+            aws_secret_access_key="testing",
+            region_name="us-east-1",
+        )
+        cls.s3.create_bucket(Bucket=cls.bucket)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.proc.terminate()
+        try:
+            cls.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.proc.kill()
+            cls.proc.wait(timeout=5)
+
+    def _delta_storage_options(self) -> dict[str, str]:
+        return {
+            "AWS_ENDPOINT_URL": self.endpoint,
+            "AWS_ACCESS_KEY_ID": "testing",
+            "AWS_SECRET_ACCESS_KEY": "testing",
+            "AWS_REGION": "us-east-1",
+            "AWS_ALLOW_HTTP": "true",
+            "AWS_S3_ALLOW_UNSAFE_RENAME": "true",
+        }
+
+    def _iceberg_s3_properties(self) -> dict[str, str]:
+        return {
+            "s3.endpoint": self.endpoint,
+            "s3.access-key-id": "testing",
+            "s3.secret-access-key": "testing",
+            "s3.region": "us-east-1",
+            "s3.path-style-access": "true",
+        }
+
+    def test_s3_plain_parquet_uri_and_storage_options(self) -> None:
+        import pyarrow.parquet as pq
+
+        opts = self._delta_storage_options()
+        s3_fs = storage.filesystem_from_storage_options(f"s3://{self.bucket}/plain", opts)
+        self.assertIsNotNone(s3_fs)
+        prefix = f"s3://{self.bucket}/plain-{uuid.uuid4().hex}"
+        rng = random.Random(11)
+        user_ids = [rng.randrange(40) for _ in range(3000)]
+        rows = pa.table({
+            "region": [rng.choice(["us", "eu", "ap"]) for _ in range(3000)],
+            "user_id": pa.array(user_ids, pa.int64()),
+            "payload": [f"https://example.test/tenant/{uid}/item/{rng.randrange(4)}/{uid:04d}" for uid in user_ids],
+            "amount": [float(uid * 10 + rng.randrange(5)) for uid in user_ids],
+        })
+        for idx in range(2):
+            loc = storage.resolve_location(f"{prefix}/part-{idx}.parquet", s3_fs)
+            pq.write_table(rows, loc.path, filesystem=s3_fs, compression="zstd", compression_level=1)
+
+        plan = oparq.fit_dataset(
+            prefix, storage_options=opts,
+            compression="zstd", compression_level=1, validation_files=0,
+        )
+        self.assertTrue(plan.sort_keys)
+
+        dest = f"s3://{self.bucket}/plain-out-{uuid.uuid4().hex}"
+        report = oparq.rewrite_dataset(
+            prefix, dest, plan=plan,
+            source_filesystem=s3_fs, destination_filesystem=s3_fs,
+            compression="zstd", compression_level=1,
+        )
+        self.assertEqual(len(report.files), 2)
+        self.assertGreater(sum(item.file_size for item in report.files), 0)
+
+    @unittest.skipUnless(HAS_DELTA, "deltalake is not installed")
+    def test_s3_delta_uri_storage_options_fit_and_rewrite(self) -> None:
+        from deltalake import DeltaTable, write_deltalake
+
+        opts = self._delta_storage_options()
+        uri = f"s3://{self.bucket}/delta-{uuid.uuid4().hex}"
+        for seed in range(2):
+            write_deltalake(
+                uri, _sample_rows(seed, 800), partition_by=["region"],
+                mode="append", storage_options=opts,
+            )
+        before = DeltaTable(uri, storage_options=opts).to_pyarrow_table()
+
+        plan = oparq.fit_dataset(
+            uri, storage_options=opts,
+            compression="zstd", compression_level=1, validation_files=0,
+        )
+        self.assertEqual(plan.table["format"], "delta")
+
+        result = tables.rewrite_delta(
+            uri, plan, storage_options=opts,
+            compression="zstd", compression_level=1, workers=2,
+        )
+        self.assertEqual(len(result.partitions), 2)
+        self.assertTrue(all(not item.skipped for item in result.partitions))
+
+        after = DeltaTable(uri, storage_options=opts).to_pyarrow_table()
+        self.assertTrue(_sorted_table(before).equals(_sorted_table(after)))
+
+        rerun = tables.rewrite_delta(uri, plan, storage_options=opts)
+        self.assertTrue(all(item.skipped for item in rerun.partitions))
+
+    @unittest.skipUnless(HAS_ICEBERG, "pyiceberg and sqlalchemy are not installed")
+    def test_s3_iceberg_fileio_fit_and_rewrite(self) -> None:
+        from pyiceberg.catalog.sql import SqlCatalog
+        from pyiceberg.table.snapshots import Operation
+
+        s3_props = self._iceberg_s3_properties()
+        with tempfile.TemporaryDirectory() as directory:
+            catalog = SqlCatalog(
+                "s3_ci",
+                uri=f"sqlite:///{directory}/catalog.db",
+                warehouse=f"s3://{self.bucket}/iceberg-{uuid.uuid4().hex}",
+                **s3_props,
+            )
+            catalog.create_namespace("analytics")
+            table = catalog.create_table(
+                "analytics.events",
+                schema=_sample_rows(0).schema,
+                properties={"write.parquet.compression-level": "1"},
+            )
+            with table.update_spec() as update:
+                update.add_identity("region")
+            for seed in range(2):
+                table.append(_sample_rows(seed, 800))
+
+            before = table.scan().to_arrow()
+            plan = oparq.fit_dataset(table, validation_files=0)
+            self.assertEqual(plan.table["format"], "iceberg")
+            self.assertEqual(plan.table["catalog"], "s3_ci")
+
+            # Also verify opening the S3 Iceberg table directly from its URI with storage_options.
+            uri_plan = oparq.fit_dataset(table.location(), storage_options=s3_props, validation_files=0)
+            self.assertEqual(uri_plan.table["format"], "iceberg")
+            self.assertEqual(uri_plan.table["snapshot"], table.current_snapshot().snapshot_id)
+
+            result = tables.rewrite_iceberg(
+                table, plan, workers=2, update_sort_order=True,
+            )
+            self.assertEqual(len(result.partitions), 2)
+            self.assertTrue(all(not item.skipped for item in result.partitions))
+
+            reloaded = catalog.load_table("analytics.events")
+            self.assertEqual(reloaded.current_snapshot().summary.operation, Operation.REPLACE)
+            after = reloaded.scan().to_arrow().cast(before.schema)
+            self.assertTrue(_sorted_table(before).equals(_sorted_table(after)))
+
+            rerun = tables.rewrite_iceberg(reloaded, plan)
+            self.assertTrue(all(item.skipped for item in rerun.partitions))
 
 
 class LiveCloudTableIntegrationTests(unittest.TestCase):

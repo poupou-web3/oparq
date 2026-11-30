@@ -7,7 +7,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from oparq import cli, RewritePlan
+from oparq import cli, fit, RewritePlan
 
 
 class CLIWorkflowTests(unittest.TestCase):
@@ -66,6 +66,85 @@ class CLIWorkflowTests(unittest.TestCase):
     def test_fit_rejects_ignored_algorithm_switch(self):
         with self.assertRaises(SystemExit), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             cli.build_parser().parse_args(["fit", "input", "plan.json", "--algorithm", "weighted"])
+
+    def test_rewrite_table_partitions_parser(self):
+        self.assertIsNone(cli._partitions([]))
+        self.assertEqual(
+            cli._partitions(["day=2024-01-01"]),
+            [{"day": "2024-01-01"}],
+        )
+        self.assertEqual(
+            cli._partitions(["region=us,day=2024-01-01", "region=eu,day=2024-01-02"]),
+            [{"region": "us", "day": "2024-01-01"}, {"region": "eu", "day": "2024-01-02"}],
+        )
+        self.assertEqual(
+            cli._partitions(['{"year": 2026}']),
+            [{"year": 2026}],
+        )
+        self.assertEqual(
+            cli._partitions(['[{"year": 2026}, {"year": null}]']),
+            [{"year": 2026}, {"year": None}],
+        )
+        for bad in ("", "no_equals", "=value", "{}", "[]", '{"a": 1', "[123]"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                cli._partitions([bad])
+
+    def test_rewrite_table_flag_validation_and_plain_parquet_refusal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plain = root / "plain"
+            plain.mkdir()
+            table = pa.table({"a": [2, 1], "b": ["x", "y"]})
+            pq.write_table(table, plain / "part.parquet", compression="zstd", compression_level=1)
+            plan_path = root / "plan.json"
+            fit(table, compression="zstd", compression_level=1).save(plan_path)
+
+            # Plain Parquet is refused cleanly.
+            stderr = io.StringIO()
+            with self.assertRaises(SystemExit) as raised, redirect_stderr(stderr):
+                cli.main(["rewrite-table", str(plain), "--plan", str(plan_path)])
+            self.assertEqual(raised.exception.code, 1)
+            self.assertIn("not a Delta Lake or Iceberg table", stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+
+            # Missing source exits cleanly.
+            stderr = io.StringIO()
+            with self.assertRaises(SystemExit) as raised, redirect_stderr(stderr):
+                cli.main(["rewrite-table", str(root / "missing"), "--plan", str(plan_path)])
+            self.assertEqual(raised.exception.code, 1)
+            self.assertIn("source not found", stderr.getvalue())
+
+            # Invalid flag combinations fail via parser.error (exit code 2).
+            invalid_cases = [
+                ["rewrite-table", str(plain), "--plan", str(plan_path),
+                 "--catalog-property", "uri=sqlite:///x.db"],
+                ["rewrite-table", "db.events", "--plan", str(plan_path),
+                 "--iceberg-catalog", "local", "--storage-option", "AWS_REGION=us-east-1"],
+                ["rewrite-table", str(plain), "--plan", str(plan_path),
+                 "--update-sort-order"],
+                ["rewrite-table", str(plain), "--plan", str(plan_path),
+                 "--sort-order-only"],
+                ["rewrite-table", "db.events", "--plan", str(plan_path),
+                 "--iceberg-catalog", "local", "--sort-order-only", "--partitions", "day=2024-01-01"],
+                ["rewrite-table", "db.events", "--plan", str(plan_path),
+                 "--iceberg-catalog", "local", "--update-sort-order", "--sort-order-only"],
+                ["rewrite-table", str(plain), "--plan", str(plan_path),
+                 "--on-delete-files", "apply"],
+                ["rewrite-table", "db.events", "--plan", str(plan_path),
+                 "--iceberg-catalog", "local", "--sort-order-only", "--dry-run"],
+                ["rewrite-table", "db.events", "--plan", str(plan_path),
+                 "--iceberg-catalog", "local", "--sort-order-only", "--allow-growth"],
+                ["rewrite-table", "db.events", "--plan", str(plan_path),
+                 "--iceberg-catalog", "local", "--sort-order-only", "--shard", "0/2"],
+                ["rewrite-table", "db.events", "--plan", str(plan_path),
+                 "--iceberg-catalog", "local", "--sort-order-only", "--progress"],
+                ["rewrite-table", "db.events", "--plan", str(plan_path),
+                 "--iceberg-catalog", "local", "--sort-order-only", "--on-delete-files", "skip"],
+            ]
+            for argv in invalid_cases:
+                with self.subTest(argv=argv), self.assertRaises(SystemExit) as raised, redirect_stderr(io.StringIO()):
+                    cli.main(argv)
+                self.assertEqual(raised.exception.code, 2)
 
 
 if __name__ == "__main__":

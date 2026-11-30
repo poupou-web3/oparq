@@ -111,6 +111,67 @@ class CompressionSettings:
         return {**self.writer_options(), "provenance": self.provenance}
 
 
+def filesystem_from_storage_options(
+    uri: str, storage_options: Mapping[str, str] | None,
+) -> fs.FileSystem | None:
+    """Build an Arrow ``S3FileSystem`` when ``storage_options`` configures an S3 URI.
+
+    Returns ``None`` for non-S3 URIs or when no recognized S3 options are set,
+    leaving ``FileSystem.from_uri`` to resolve normally.
+    """
+
+    if not storage_options:
+        return None
+    scheme = urlsplit(uri).scheme.lower()
+    if scheme not in ("s3", "s3a", "s3n"):
+        return None
+    lowered = {str(key).lower(): str(value) for key, value in storage_options.items()}
+    endpoint = (
+        lowered.get("aws_endpoint_url")
+        or lowered.get("aws_endpoint")
+        or lowered.get("s3.endpoint")
+        or lowered.get("endpoint_url")
+    )
+    access_key = lowered.get("aws_access_key_id") or lowered.get("s3.access-key-id")
+    secret_key = lowered.get("aws_secret_access_key") or lowered.get("s3.secret-access-key")
+    session_token = lowered.get("aws_session_token") or lowered.get("s3.session-token")
+    region = (
+        lowered.get("aws_region")
+        or lowered.get("aws_default_region")
+        or lowered.get("s3.region")
+    )
+    allow_http = lowered.get("aws_allow_http", "").lower() in ("1", "true", "yes")
+    path_style = lowered.get("s3.path-style-access", "").lower() in ("1", "true", "yes")
+    addressing = lowered.get("aws_s3_addressing_style", "").lower()
+    if not any((endpoint, access_key, secret_key, session_token, region, allow_http, path_style, addressing)):
+        return None
+    kwargs: dict[str, Any] = {}
+    if access_key is not None:
+        kwargs["access_key"] = access_key
+    if secret_key is not None:
+        kwargs["secret_key"] = secret_key
+    if session_token is not None:
+        kwargs["session_token"] = session_token
+    if region is not None:
+        kwargs["region"] = region
+    if endpoint is not None:
+        parsed_ep = urlsplit(endpoint)
+        if parsed_ep.scheme:
+            kwargs["scheme"] = parsed_ep.scheme
+            kwargs["endpoint_override"] = parsed_ep.netloc + parsed_ep.path.rstrip("/")
+        else:
+            kwargs["endpoint_override"] = endpoint.rstrip("/")
+            if allow_http:
+                kwargs["scheme"] = "http"
+    elif allow_http:
+        kwargs["scheme"] = "http"
+    if path_style or addressing == "path":
+        kwargs["force_virtual_addressing"] = False
+    elif addressing == "virtual":
+        kwargs["force_virtual_addressing"] = True
+    return fs.S3FileSystem(**kwargs)
+
+
 def resolve_location(
     source: str | Path, filesystem: fs.FileSystem | None = None,
 ) -> StorageLocation:
