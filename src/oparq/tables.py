@@ -1577,6 +1577,206 @@ def rewrite_delta(
 
 # --- Native sorted rewrite of an Iceberg table (atomic REPLACE snapshot) ---------
 
+def _iceberg_data_file(
+    io: Any, table_metadata: Any, file_path: str,
+    *, spec_id: int, partition_record: Any,
+) -> Any:
+    """Build a PyIceberg ``DataFile`` for ``file_path`` under ``spec_id``."""
+
+    import pyarrow.parquet as pq
+
+    pyiceberg_pyarrow = _require("pyiceberg.io.pyarrow", "iceberg")
+    pyiceberg_manifest = _require("pyiceberg.manifest", "iceberg")
+
+    input_file = io.new_input(file_path)
+    with input_file.open() as input_stream:
+        parquet_metadata = pq.read_metadata(input_stream)
+    schema = table_metadata.schema()
+    check_compat = getattr(pyiceberg_pyarrow, "_check_pyarrow_schema_compatible", None)
+    if check_compat is not None:
+        check_compat(
+            schema, parquet_metadata.schema.to_arrow_schema(),
+            format_version=table_metadata.format_version,
+        )
+    statistics = pyiceberg_pyarrow.data_file_statistics_from_parquet_metadata(
+        parquet_metadata=parquet_metadata,
+        stats_columns=pyiceberg_pyarrow.compute_statistics_plan(schema, table_metadata.properties),
+        parquet_column_mapping=pyiceberg_pyarrow.parquet_path_to_id_mapping(schema),
+    )
+    data_file = pyiceberg_manifest.DataFile.from_args(
+        content=pyiceberg_manifest.DataFileContent.DATA,
+        file_path=file_path,
+        file_format=pyiceberg_manifest.FileFormat.PARQUET,
+        partition=partition_record,
+        file_size_in_bytes=len(input_file),
+        sort_order_id=None,
+        equality_ids=None,
+        key_metadata=None,
+        **statistics.to_serialized_dict(),
+    )
+    data_file.spec_id = spec_id
+    return data_file
+
+
+def _coerce_iceberg_partition_value(name: str, value: Any, field_type: Any) -> Any:
+    """Coerce a partition filter value (including CLI strings) to Iceberg's internal form."""
+
+    import datetime
+    import uuid
+    from decimal import Decimal
+
+    if value is None or field_type is None:
+        return value
+
+    types_mod = _require("pyiceberg.types", "iceberg")
+    literals_mod = _require("pyiceberg.expressions.literals", "iceberg")
+
+    if isinstance(field_type, types_mod.StringType):
+        return value
+    if isinstance(value, str) and value.strip().lower() == "null":
+        return None
+    if isinstance(field_type, types_mod.BooleanType):
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            lowered = value.strip().lower()
+            if lowered == "true":
+                return True
+            if lowered == "false":
+                return False
+        raise ValueError(f"invalid boolean value {value!r} for Iceberg partition field {name!r}")
+    if isinstance(field_type, (types_mod.IntegerType, types_mod.LongType)):
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            try:
+                return int(value.strip())
+            except ValueError as error:
+                raise ValueError(
+                    f"invalid integer value {value!r} for Iceberg partition field {name!r}"
+                ) from error
+        raise ValueError(f"invalid integer value {value!r} for Iceberg partition field {name!r}")
+    if isinstance(field_type, (types_mod.FloatType, types_mod.DoubleType)):
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+        if isinstance(value, str):
+            try:
+                return float(value.strip())
+            except ValueError as error:
+                raise ValueError(
+                    f"invalid float value {value!r} for Iceberg partition field {name!r}"
+                ) from error
+        raise ValueError(f"invalid float value {value!r} for Iceberg partition field {name!r}")
+    if isinstance(field_type, types_mod.DateType):
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        if isinstance(value, datetime.date) and not isinstance(value, datetime.datetime):
+            return literals_mod.literal(value).to(field_type).value
+        if isinstance(value, str):
+            text = value.strip()
+            try:
+                return literals_mod.literal(text).to(field_type).value
+            except ValueError:
+                try:
+                    return int(text)
+                except ValueError as error:
+                    raise ValueError(
+                        f"invalid date value {value!r} for Iceberg partition field {name!r}"
+                    ) from error
+        raise ValueError(f"invalid date value {value!r} for Iceberg partition field {name!r}")
+    if isinstance(field_type, (types_mod.TimestampType, types_mod.TimestamptzType)):
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        if isinstance(value, datetime.datetime):
+            return literals_mod.literal(value).to(field_type).value
+        if isinstance(value, str):
+            text = value.strip()
+            if isinstance(field_type, types_mod.TimestamptzType) and text.endswith(("Z", "z")):
+                text = text[:-1] + "+00:00"
+            try:
+                return literals_mod.literal(text).to(field_type).value
+            except ValueError:
+                try:
+                    return int(text)
+                except ValueError as error:
+                    raise ValueError(
+                        f"invalid timestamp value {value!r} for Iceberg partition field {name!r}"
+                    ) from error
+        raise ValueError(f"invalid timestamp value {value!r} for Iceberg partition field {name!r}")
+    if isinstance(field_type, types_mod.TimeType):
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        if isinstance(value, (datetime.time, str)):
+            try:
+                return literals_mod.literal(value).to(field_type).value
+            except ValueError as error:
+                raise ValueError(
+                    f"invalid time value {value!r} for Iceberg partition field {name!r}"
+                ) from error
+        raise ValueError(f"invalid time value {value!r} for Iceberg partition field {name!r}")
+    if isinstance(field_type, types_mod.DecimalType):
+        from decimal import InvalidOperation
+
+        if isinstance(value, Decimal):
+            return value
+        if isinstance(value, str) or (isinstance(value, (int, float)) and not isinstance(value, bool)):
+            try:
+                return Decimal(str(value).strip())
+            except InvalidOperation as error:
+                raise ValueError(
+                    f"invalid decimal value {value!r} for Iceberg partition field {name!r}"
+                ) from error
+        raise ValueError(f"invalid decimal value {value!r} for Iceberg partition field {name!r}")
+    if isinstance(field_type, types_mod.UUIDType):
+        if isinstance(value, uuid.UUID):
+            return value
+        if isinstance(value, bytes):
+            return uuid.UUID(bytes=value)
+        if isinstance(value, str):
+            try:
+                return uuid.UUID(value.strip())
+            except ValueError as error:
+                raise ValueError(
+                    f"invalid UUID value {value!r} for Iceberg partition field {name!r}"
+                ) from error
+        raise ValueError(f"invalid UUID value {value!r} for Iceberg partition field {name!r}")
+    return value
+
+
+def _coerce_iceberg_partitions(
+    table: Any,
+    selections: Sequence[Mapping[str, Any]] | None,
+) -> list[dict[str, Any]] | None:
+    if selections is None:
+        return None
+    schemas = [table.schema()]
+    if callable(getattr(table, "schemas", None)):
+        schemas.extend(table.schemas().values())
+    field_types: dict[str, Any] = {}
+    for spec in table.specs().values():
+        for spec_field in spec.fields:
+            if spec_field.name in field_types:
+                continue
+            source_field = None
+            for schema in schemas:
+                try:
+                    source_field = schema.find_field(spec_field.source_id)
+                    break
+                except ValueError:
+                    continue
+            if source_field is not None:
+                field_types[spec_field.name] = spec_field.transform.result_type(
+                    source_field.field_type
+                )
+    return [
+        {
+            key: _coerce_iceberg_partition_value(key, value, field_types.get(key))
+            for key, value in selection.items()
+        }
+        for selection in selections
+    ]
+
+
 def _iceberg_replace_producer(
     transaction: Any, io: Any, snapshot_properties: dict[str, str],
     *, expected_deletes: Mapping[str, frozenset[str]] | None = None,
@@ -1584,6 +1784,7 @@ def _iceberg_replace_producer(
 ) -> Any:
     """Build a PyIceberg snapshot producer that commits an Operation.REPLACE snapshot."""
 
+    pyiceberg_manifest = _require("pyiceberg.manifest", "iceberg")
     snapshots = _require("pyiceberg.table.snapshots", "iceberg")
     snapshot_mod = _require("pyiceberg.table.update.snapshot", "iceberg")
 
@@ -1609,16 +1810,94 @@ def _iceberg_replace_producer(
                         )
             return None
 
-        def _summary(self, properties: dict[str, str] = snapshot_mod.EMPTY_DICT) -> Any:
-            original = self._operation
-            self._operation = snapshots.Operation.OVERWRITE
+        def _manifests(self) -> list[Any]:
+            default_spec_id = self._transaction.table_metadata.default_spec_id
+            if not self._added_data_files or all(
+                df.spec_id == default_spec_id for df in self._added_data_files
+            ):
+                return super()._manifests()
+            # Group added files by their own spec_id so partition-evolved files
+            # are written into manifests carrying their PartitionSpec rather
+            # than the table's current default spec.
+            added_by_spec: dict[int, list[Any]] = {}
+            for data_file in self._added_data_files:
+                added_by_spec.setdefault(data_file.spec_id, []).append(data_file)
+            saved_added = self._added_data_files
+            self._added_data_files = []
             try:
-                summary = super()._summary(properties)
+                base_manifests = super()._manifests()
             finally:
-                self._operation = original
+                self._added_data_files = saved_added
+            added_manifests = []
+            for added_spec_id, data_files in added_by_spec.items():
+                with self.new_manifest_writer(spec=self.spec(added_spec_id)) as writer:
+                    for data_file in data_files:
+                        writer.add(
+                            pyiceberg_manifest.ManifestEntry.from_args(
+                                status=pyiceberg_manifest.ManifestEntryStatus.ADDED,
+                                snapshot_id=self._snapshot_id,
+                                sequence_number=None,
+                                file_sequence_number=None,
+                                data_file=data_file,
+                            )
+                        )
+                added_manifests.append(writer.to_manifest_file())
+            return self._process_manifests(added_manifests + base_manifests)
+
+        def _summary(self, properties: dict[str, str] = snapshot_mod.EMPTY_DICT) -> Any:
+            table_metadata = self._transaction.table_metadata
+            default_spec_id = table_metadata.default_spec_id
+            if all(df.spec_id == default_spec_id for df in self._added_data_files):
+                original = self._operation
+                self._operation = snapshots.Operation.OVERWRITE
+                try:
+                    summary = super()._summary(properties)
+                finally:
+                    self._operation = original
+                return snapshots.Summary(
+                    operation=snapshots.Operation.REPLACE,
+                    **summary.additional_properties,
+                )
+            from pyiceberg.table import TableProperties
+
+            schema = table_metadata.schema()
+            specs = table_metadata.specs()
+            limit = int(
+                table_metadata.properties.get(
+                    TableProperties.WRITE_PARTITION_SUMMARY_LIMIT,
+                    TableProperties.WRITE_PARTITION_SUMMARY_LIMIT_DEFAULT,
+                )
+            )
+            ssc = snapshots.SnapshotSummaryCollector(partition_summary_limit=limit)
+            for data_file in self._added_data_files:
+                ssc.add_file(
+                    data_file=data_file,
+                    partition_spec=specs[data_file.spec_id],
+                    schema=schema,
+                )
+            for data_file in self._deleted_data_files:
+                ssc.remove_file(
+                    data_file=data_file,
+                    partition_spec=specs[data_file.spec_id],
+                    schema=schema,
+                )
+            previous_snapshot = (
+                table_metadata.snapshot_by_id(self._parent_snapshot_id)
+                if self._parent_snapshot_id is not None else None
+            )
+            overwritten = snapshots.update_snapshot_summaries(
+                summary=snapshots.Summary(
+                    operation=snapshots.Operation.OVERWRITE,
+                    **ssc.build(),
+                    **properties,
+                ),
+                previous_summary=(
+                    previous_snapshot.summary if previous_snapshot is not None else None
+                ),
+            )
             return snapshots.Summary(
                 operation=snapshots.Operation.REPLACE,
-                **summary.additional_properties,
+                **overwritten.additional_properties,
             )
 
     return _ReplaceDataFiles(
@@ -1680,9 +1959,10 @@ def rewrite_iceberg(
       equality delete files (``skip_reason="delete_files"``) and rewrite all
       clean partitions.
     - ``"apply"``: rewrite partitions with position delete files through
-      PyIceberg's delete-applying scan (partitions with equality delete files
-      are still skipped with ``skip_reason="equality_delete_files"`` because
-      PyIceberg's Arrow scan does not apply equality deletes).
+      PyIceberg's delete-applying scan (bypassing the non-growth guard so
+      compacting active deletes always commits; partitions with equality delete
+      files are still skipped with ``skip_reason="equality_delete_files"``
+      because PyIceberg's Arrow scan does not apply equality deletes).
     - ``"error"``: raise ``ValueError`` if any targeted partition has active
       delete files.
 
@@ -1759,12 +2039,13 @@ def rewrite_iceberg(
         groups.setdefault(key, []).append((task, place_uri(data_file.file_path)))
         group_records[key] = data_file.partition
 
+    coerced_partitions = _coerce_iceberg_partitions(table, partitions)
     ordered_keys = [
         key for key in sorted(
             groups,
             key=lambda item: (item[0], [(k, "" if v is None else str(v)) for k, v in item[1]]),
         )
-        if _matches(dict(key[1]), partitions) and in_shard(_iceberg_shard_key(key), parsed_shard)
+        if _matches(dict(key[1]), coerced_partitions) and in_shard(_iceberg_shard_key(key), parsed_shard)
     ]
     if on_delete_files == "error" and any(
         task.delete_files for key in ordered_keys for task, _ in groups[key]
@@ -1911,7 +2192,7 @@ def rewrite_iceberg(
                     pass
             written = []
         after = sum(size for _, _, size, _ in written)
-        if not allow_growth and after >= before:
+        if not allow_growth and not has_deletes and after >= before:
             for _, target, _, _ in written:
                 try:
                     source.filesystem.delete_file(target)
@@ -1923,13 +2204,13 @@ def rewrite_iceberg(
             )
         committing = False
         try:
-            new_data_files = []
-            for uri, _, _, _ in written:
-                df = pyiceberg_pyarrow.parquet_file_to_data_file(table.io, table.metadata, uri)
-                if table.metadata.default_spec_id != spec_id:
-                    df.spec_id = spec_id
-                    df.partition = partition_record
-                new_data_files.append(df)
+            new_data_files = [
+                _iceberg_data_file(
+                    table.io, table.metadata, uri,
+                    spec_id=spec_id, partition_record=partition_record,
+                )
+                for uri, _, _, _ in written
+            ]
             removed_paths = {item.file_path for item in old_files}
             initial_deletes = {
                 task.file.file_path: frozenset(d.file_path for d in task.delete_files)

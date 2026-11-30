@@ -248,6 +248,36 @@ def _print_progress(result: object, completed: int, total: int) -> None:
           file=sys.stderr, flush=True)
 
 
+def _print_table_progress(
+    result: object, completed: int, total: int, *, dry_run: bool = False,
+) -> None:
+    import sys
+
+    partition = getattr(result, "partition", None) or {}
+    label = (
+        ",".join(f"{k}={'null' if v is None else v}" for k, v in sorted(partition.items()))
+        if partition else "(table)"
+    )
+    if result.skipped:
+        reason = f" ({result.skip_reason})" if getattr(result, "skip_reason", None) else ""
+        print(
+            f"[{completed}/{total}] skipped{reason} {label} {_bytes(result.bytes_before)}",
+            file=sys.stderr, flush=True,
+        )
+    elif dry_run:
+        print(
+            f"[{completed}/{total}] would rewrite {label} {_bytes(result.bytes_before)} "
+            f"({result.files_removed} files)",
+            file=sys.stderr, flush=True,
+        )
+    else:
+        print(
+            f"[{completed}/{total}] rewritten {label} "
+            f"{_bytes(result.bytes_before)} -> {_bytes(result.bytes_after)}",
+            file=sys.stderr, flush=True,
+        )
+
+
 def _describe(settings: dict[str, object]) -> str:
     import pyarrow as pa
 
@@ -418,6 +448,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="rewrite partitions even when oparq already wrote them with this plan's keys",
     )
     table_exec.add_argument(
+        "--allow-growth", action="store_true",
+        help="commit rewritten partitions even when output bytes are not smaller than input bytes",
+    )
+    table_exec.add_argument(
+        "--dry-run", action="store_true",
+        help="preview affected partitions without writing files, committing, or updating sort order",
+    )
+    table_exec.add_argument(
+        "--progress", action="store_true",
+        help="print one line per finished partition to stderr",
+    )
+    table_exec.add_argument(
+        "--shard", metavar="INDEX/COUNT",
+        help="process only shard INDEX of COUNT, split by canonical partition key hash",
+    )
+    table_exec.add_argument(
+        "--on-delete-files", choices=("skip", "apply", "error"), default=None,
+        help="Iceberg partitions with active delete files: skip (default), apply (position "
+             "deletes), or error (requires --iceberg-catalog)",
+    )
+    table_exec.add_argument(
         "--compression", default=None,
         help="output codec (defaults to the plan's or table's compression)",
     )
@@ -514,18 +565,36 @@ def main(argv: Sequence[str] | None = None) -> None:
 def _print_table_rewrite_summary(
     label: str, partitions: Sequence[object], before: int, after: int,
     *, version_label: str, version: int | None,
+    shard: tuple[int, int] | None = None, dry_run: bool = False,
 ) -> None:
+    from collections import Counter
+
     rewritten = sum(1 for item in partitions if not item.skipped)
-    skipped = sum(1 for item in partitions if item.skipped)
+    skipped_items = [item for item in partitions if item.skipped]
+    skipped = len(skipped_items)
     removed = sum(item.files_removed for item in partitions)
     added = sum(item.files_added for item in partitions)
+    tags = []
+    if dry_run:
+        tags.append("dry run")
+    if shard is not None:
+        tags.append(f"shard {shard[0]}/{shard[1]}")
+    suffix = f" ({', '.join(tags)})" if tags else ""
+    skip_detail = ""
+    if skipped_items:
+        reasons = Counter(getattr(item, "skip_reason", None) or "skipped" for item in skipped_items)
+        skip_detail = " (" + ", ".join(f"{k}={v}" for k, v in sorted(reasons.items())) + ")"
+    action_label = "candidates" if dry_run else "rewritten"
     print(f"table: {label}")
     print(
-        f"partitions: {len(partitions)}; rewritten={rewritten} skipped={skipped}; "
-        f"files: {removed} -> {added}"
+        f"partitions: {len(partitions)}{suffix}; {action_label}={rewritten} "
+        f"skipped={skipped}{skip_detail}; files: {removed} -> {added}"
     )
     if before:
-        print(f"bytes: {_bytes(before)} -> {_bytes(after)} ({after / before - 1:+.1%})")
+        if dry_run:
+            print(f"bytes: {_bytes(before)} candidate")
+        else:
+            print(f"bytes: {_bytes(before)} -> {_bytes(after)} ({after / before - 1:+.1%})")
     if version is not None:
         print(f"{version_label}: {version}")
 
@@ -549,13 +618,28 @@ def _run_rewrite_table(parser: argparse.ArgumentParser, args: argparse.Namespace
     if (args.sort_order_only or args.update_sort_order) and not args.iceberg_catalog:
         flag = "--sort-order-only" if args.sort_order_only else "--update-sort-order"
         parser.error(f"{flag} requires --iceberg-catalog")
-    if args.sort_order_only and args.partitions:
-        parser.error("--partitions cannot be used with --sort-order-only")
+    if args.on_delete_files is not None and not args.iceberg_catalog:
+        parser.error("--on-delete-files requires --iceberg-catalog")
+    if args.sort_order_only:
+        for flag, active in (
+            ("--partitions", bool(args.partitions)),
+            ("--shard", args.shard is not None),
+            ("--dry-run", args.dry_run),
+            ("--allow-growth", args.allow_growth),
+            ("--progress", args.progress),
+            ("--on-delete-files", args.on_delete_files is not None),
+        ):
+            if active:
+                parser.error(f"{flag} cannot be used with --sort-order-only")
 
     plan = RewritePlan.load(args.plan)
     partitions = _partitions(args.partitions)
     storage_options = _pairs(args.storage_option, "--storage-option")
     workers = args.workers or (os.cpu_count() or 1)
+    progress_cb = (
+        (lambda item, done, total: _print_table_progress(item, done, total, dry_run=args.dry_run))
+        if args.progress else None
+    )
 
     if args.iceberg_catalog:
         catalog = _require("pyiceberg.catalog", "iceberg").load_catalog(
@@ -584,7 +668,12 @@ def _run_rewrite_table(parser: argparse.ArgumentParser, args: argparse.Namespace
             workers=workers,
             max_attempts=args.max_attempts,
             force=args.force,
+            allow_growth=args.allow_growth,
+            dry_run=args.dry_run,
+            progress=progress_cb,
+            shard=args.shard,
             update_sort_order=args.update_sort_order,
+            on_delete_files=args.on_delete_files or "skip",
         )
         _print_table_rewrite_summary(
             f"Iceberg {args.source} ({result.location})",
@@ -593,8 +682,10 @@ def _run_rewrite_table(parser: argparse.ArgumentParser, args: argparse.Namespace
             result.bytes_after,
             version_label="snapshot",
             version=result.snapshot_id,
+            shard=result.shard,
+            dry_run=result.dry_run,
         )
-        if args.update_sort_order:
+        if args.update_sort_order and not args.dry_run:
             print(f"sort order: {iceberg_sort_order(plan)}")
         return
 
@@ -653,6 +744,10 @@ def _run_rewrite_table(parser: argparse.ArgumentParser, args: argparse.Namespace
         workers=workers,
         max_attempts=args.max_attempts,
         force=args.force,
+        allow_growth=args.allow_growth,
+        dry_run=args.dry_run,
+        progress=progress_cb,
+        shard=args.shard,
     )
     _print_table_rewrite_summary(
         f"Delta Lake {result.location}",
@@ -661,6 +756,8 @@ def _run_rewrite_table(parser: argparse.ArgumentParser, args: argparse.Namespace
         result.bytes_after,
         version_label="version",
         version=result.version,
+        shard=result.shard,
+        dry_run=result.dry_run,
     )
 
 

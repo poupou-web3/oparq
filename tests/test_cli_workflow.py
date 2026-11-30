@@ -128,6 +128,18 @@ class CLIWorkflowTests(unittest.TestCase):
                  "--iceberg-catalog", "local", "--sort-order-only", "--partitions", "day=2024-01-01"],
                 ["rewrite-table", "db.events", "--plan", str(plan_path),
                  "--iceberg-catalog", "local", "--update-sort-order", "--sort-order-only"],
+                ["rewrite-table", str(plain), "--plan", str(plan_path),
+                 "--on-delete-files", "apply"],
+                ["rewrite-table", "db.events", "--plan", str(plan_path),
+                 "--iceberg-catalog", "local", "--sort-order-only", "--dry-run"],
+                ["rewrite-table", "db.events", "--plan", str(plan_path),
+                 "--iceberg-catalog", "local", "--sort-order-only", "--allow-growth"],
+                ["rewrite-table", "db.events", "--plan", str(plan_path),
+                 "--iceberg-catalog", "local", "--sort-order-only", "--shard", "0/2"],
+                ["rewrite-table", "db.events", "--plan", str(plan_path),
+                 "--iceberg-catalog", "local", "--sort-order-only", "--progress"],
+                ["rewrite-table", "db.events", "--plan", str(plan_path),
+                 "--iceberg-catalog", "local", "--sort-order-only", "--on-delete-files", "skip"],
             ]
             for argv in invalid_cases:
                 with self.subTest(argv=argv), self.assertRaises(SystemExit) as raised, redirect_stderr(io.StringIO()):

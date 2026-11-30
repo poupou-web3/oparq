@@ -477,6 +477,36 @@ class DeltaTests(unittest.TestCase):
             piece = pq.read_table(path)
             self.assertTrue(piece.equals(tables.sort_rows(piece, plan)))
 
+        # Rerun skips all; --force rewrites all.
+        rerun_out = io.StringIO()
+        with redirect_stdout(rerun_out):
+            main(["rewrite-table", self.uri, "--plan", str(plan_path)])
+        self.assertIn("partitions: 3; rewritten=0 skipped=3 (already_sorted=3)", rerun_out.getvalue())
+
+        # --force without --allow-growth on the same target size hits no_size_reduction.
+        no_gain_out = io.StringIO()
+        no_gain_err = io.StringIO()
+        with redirect_stdout(no_gain_out), patch("sys.stderr", no_gain_err):
+            main(["rewrite-table", self.uri, "--plan", str(plan_path),
+                  "--target-file-size", "16KiB", "--force", "--progress"])
+        self.assertIn("no_size_reduction=3", no_gain_out.getvalue())
+        self.assertIn("skipped (no_size_reduction)", no_gain_err.getvalue())
+
+        # --allow-growth overrides no_size_reduction; --dry-run and --shard work.
+        dry_out = io.StringIO()
+        dry_err = io.StringIO()
+        with redirect_stdout(dry_out), patch("sys.stderr", dry_err):
+            main(["rewrite-table", self.uri, "--plan", str(plan_path),
+                  "--dry-run", "--force", "--shard", "0/1", "--progress"])
+        self.assertIn("(dry run, shard 0/1); candidates=3 skipped=0", dry_out.getvalue())
+        self.assertIn("would rewrite", dry_err.getvalue())
+
+        allow_out = io.StringIO()
+        with redirect_stdout(allow_out):
+            main(["rewrite-table", self.uri, "--plan", str(plan_path),
+                  "--target-file-size", "16KiB", "--force", "--allow-growth"])
+        self.assertIn("partitions: 3; rewritten=3 skipped=0", allow_out.getvalue())
+
         # Passing a partition subdirectory is refused in favor of root + --partitions.
         subdir = next(Path(self.uri).glob("region=eu*"))
         with self.assertRaises(SystemExit) as raised, patch("sys.stderr", new_callable=io.StringIO) as err:
@@ -1171,6 +1201,227 @@ class IcebergTests(unittest.TestCase):
         with patch.object(oparq_io, "write", concurrent_delete):
             with self.assertRaisesRegex(RuntimeError, "gained delete files"):
                 tables.rewrite_iceberg(self.table, plan, partitions=[{"region": "us"}])
+
+    def test_rewrite_iceberg_partition_evolution(self):
+        from pyiceberg.schema import Schema
+        from pyiceberg.table.snapshots import Operation
+        from pyiceberg.types import DoubleType, IntegerType, NestedField, StringType
+
+        schema = Schema(
+            NestedField(1, "region", StringType()),
+            NestedField(2, "bucket", IntegerType()),
+            NestedField(3, "status", StringType()),
+            NestedField(4, "payload", StringType()),
+            NestedField(5, "amount", DoubleType()),
+        )
+        tbl = self.catalog.create_table(
+            "db.evolved", schema=schema,
+            properties={"write.parquet.compression-level": "1"},
+        )
+
+        def make_batch(seed: int, n: int = 800) -> pa.Table:
+            rng = random.Random(seed)
+            return pa.table({
+                "region": pa.array([rng.choice(["us", "eu"]) for _ in range(n)], pa.string()),
+                "bucket": pa.array([rng.choice([1, 2]) for _ in range(n)], pa.int32()),
+                "status": pa.array([rng.choice(["ok", "fail", "retry"]) for _ in range(n)], pa.string()),
+                "payload": pa.array(["p" * 40 + rng.choice(["a", "b"]) for _ in range(n)], pa.string()),
+                "amount": pa.array([rng.random() for _ in range(n)], pa.float64()),
+            })
+
+        # spec_id=0 (unpartitioned)
+        tbl.append(make_batch(1))
+        # evolve to spec_id=1 (partitioned by region)
+        with tbl.update_spec() as update:
+            update.add_identity("region")
+        tbl = self.catalog.load_table("db.evolved")
+        tbl.append(make_batch(2))
+        # evolve to spec_id=2 (partitioned by region, bucket)
+        with tbl.update_spec() as update:
+            update.add_identity("bucket")
+        tbl = self.catalog.load_table("db.evolved")
+        tbl.append(make_batch(3))
+
+        before = tbl.scan().to_arrow()
+        spec_ids_before = {task.file.spec_id for task in tbl.scan().plan_files()}
+        self.assertEqual(spec_ids_before, {0, 1, 2})
+
+        plan = RewritePlan(
+            algorithm="weighted", sort_keys=("status", "payload"), prefix_keys=(),
+            column_types=tuple((f.name, str(f.type)) for f in before.schema),
+            compression="zstd", compression_level=1,
+            null_placement="at_end",
+            sampled_rows=before.num_rows, value_order="natural",
+        )
+        result = tables.rewrite_iceberg(tbl, plan, allow_growth=True)
+        # 1 unpartitioned (spec 0) + 2 region partitions (spec 1) + 4 (region, bucket) partitions (spec 2)
+        self.assertEqual(len(result.partitions), 7)
+        self.assertTrue(all(not item.skipped for item in result.partitions))
+
+        reloaded = self.catalog.load_table("db.evolved")
+        self.assertEqual(reloaded.current_snapshot().summary.operation, Operation.REPLACE)
+        after = reloaded.scan().to_arrow().cast(before.schema)
+        self.assertTrue(_sorted(before).equals(_sorted(after)))
+        spec_ids_after = {task.file.spec_id for task in reloaded.scan().plan_files()}
+        self.assertEqual(spec_ids_after, {0, 1, 2})
+
+        # Filtered scans across evolved specs preserve every matching row.
+        us_before = before.filter(pa.compute.equal(before["region"], "us"))
+        us_after = reloaded.scan(row_filter="region == 'us'").to_arrow().cast(before.schema)
+        self.assertTrue(_sorted(us_before).equals(_sorted(us_after)))
+
+        # Rerun skips every partition across all three specs.
+        rerun = tables.rewrite_iceberg(reloaded, plan)
+        self.assertEqual(len(rerun.partitions), 7)
+        self.assertTrue(all(item.skipped and item.skip_reason == "already_sorted"
+                            for item in rerun.partitions))
+
+    def test_rewrite_iceberg_partition_coercion_and_cli_flags(self):
+        import datetime
+        from decimal import Decimal
+        import uuid
+        from pyiceberg.partitioning import PartitionField, PartitionSpec
+        from pyiceberg.schema import Schema
+        from pyiceberg.transforms import IdentityTransform
+        from pyiceberg.types import (
+            BooleanType, DateType, DecimalType, IntegerType, NestedField, StringType, UUIDType,
+        )
+
+        u1 = uuid.UUID("11111111-2222-3333-4444-555555555555")
+        u2 = uuid.UUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        schema = Schema(
+            NestedField(1, "bucket", IntegerType()),
+            NestedField(2, "active", BooleanType()),
+            NestedField(3, "day", DateType()),
+            NestedField(4, "rate", DecimalType(6, 2)),
+            NestedField(5, "uid", UUIDType()),
+            NestedField(6, "status", StringType()),
+            NestedField(7, "payload", StringType()),
+        )
+        spec = PartitionSpec(
+            PartitionField(1, 1000, IdentityTransform(), "bucket"),
+            PartitionField(2, 1001, IdentityTransform(), "active"),
+            PartitionField(3, 1002, IdentityTransform(), "day"),
+            PartitionField(4, 1003, IdentityTransform(), "rate"),
+            PartitionField(5, 1004, IdentityTransform(), "uid"),
+        )
+        tbl = self.catalog.create_table(
+            "db.typed_parts", schema=schema, partition_spec=spec,
+            properties={"write.parquet.compression-level": "1"},
+        )
+        rng = random.Random(7)
+        n = 400
+        rows = pa.table({
+            "bucket": pa.array([1 if i < n // 2 else 2 for i in range(n)], pa.int32()),
+            "active": pa.array([True if i < n // 2 else False for i in range(n)], pa.bool_()),
+            "day": pa.array(
+                [datetime.date(2026, 3, 15) if i < n // 2 else datetime.date(2026, 3, 16) for i in range(n)],
+                pa.date32(),
+            ),
+            "rate": pa.array(
+                [Decimal("12.50") if i < n // 2 else Decimal("99.00") for i in range(n)],
+                pa.decimal128(6, 2),
+            ),
+            "uid": pa.array([u1.bytes if i < n // 2 else u2.bytes for i in range(n)], pa.binary(16)),
+            "status": pa.array([rng.choice(["ok", "fail", "retry"]) for _ in range(n)], pa.string()),
+            "payload": pa.array(["x" * 40 + rng.choice(["a", "b"]) for _ in range(n)], pa.string()),
+        })
+        tbl.append(rows)
+
+        warehouse = Path(self.directory.name)
+        plan_path = warehouse / "typed-plan.json"
+        plan = RewritePlan(
+            algorithm="weighted", sort_keys=("status", "payload"), prefix_keys=(),
+            column_types=tuple((f.name, str(f.type)) for f in rows.schema),
+            compression="zstd", compression_level=1,
+            null_placement="at_end",
+            sampled_rows=n, value_order="natural",
+        )
+        plan.save(plan_path)
+        catalog_args = [
+            "--iceberg-catalog", "local",
+            "--catalog-property", f"uri=sqlite:///{warehouse}/catalog.db",
+            "--catalog-property", f"warehouse={warehouse.as_uri()}",
+        ]
+
+        # CLI KEY=VALUE string filters coerce int, bool, ISO date, decimal, and UUID.
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out), patch("sys.stderr", err):
+            main([
+                "rewrite-table", "db.typed_parts", "--plan", str(plan_path), *catalog_args,
+                "--partitions", f"bucket=1,active=true,day=2026-03-15,rate=12.5,uid={u1}",
+                "--allow-growth", "--progress",
+            ])
+        self.assertIn("partitions: 1; rewritten=1 skipped=0", out.getvalue())
+        self.assertIn("rewritten", err.getvalue())
+
+        # Invalid non-integer partition value raises ValueError instead of silently matching 0.
+        with self.assertRaisesRegex(ValueError, "invalid integer value"):
+            tables.rewrite_iceberg(
+                self.catalog.load_table("db.typed_parts"), plan,
+                partitions=[{"bucket": "not-a-number"}],
+            )
+
+        # Python API also accepts native datetime.date and string filters.
+        res = tables.rewrite_iceberg(
+            self.catalog.load_table("db.typed_parts"), plan,
+            partitions=[{"day": datetime.date(2026, 3, 16), "bucket": "2"}],
+            allow_growth=True,
+        )
+        self.assertEqual(len(res.partitions), 1)
+        self.assertFalse(res.partitions[0].skipped)
+
+    def test_rewrite_iceberg_delete_compaction_unblocked_under_default_allow_growth(self):
+        warehouse = Path(self.directory.name)
+        plan_path = warehouse / "del-plan.json"
+        plan = oparq.fit_dataset(self.table, validation_files=0)
+        plan.save(plan_path)
+        catalog_args = [
+            "--iceberg-catalog", "local",
+            "--catalog-property", f"uri=sqlite:///{warehouse}/catalog.db",
+            "--catalog-property", f"warehouse={warehouse.as_uri()}",
+        ]
+
+        # First rewrite so 'us' is already optimally sorted and compressed.
+        tables.rewrite_iceberg(self.table, plan, partitions=[{"region": "us"}])
+        tbl = self.catalog.load_table("db.events")
+        us_tasks = [t for t in tbl.scan().plan_files() if t.file.partition[0] == "us"]
+        self.assertEqual(len(us_tasks), 1)
+        # Delete a single row: rewriting an already-sorted file with 1 fewer row can
+        # produce a file >= the old data file's byte size (non-growth guard must NOT skip).
+        self._commit_position_deletes(tbl, us_tasks[0].file, [0])
+
+        # Exercise via CLI --on-delete-files skip, then --on-delete-files apply (default allow_growth=False).
+        skip_out = io.StringIO()
+        with redirect_stdout(skip_out):
+            main(["rewrite-table", "db.events", "--plan", str(plan_path), *catalog_args,
+                  "--partitions", "region=us", "--on-delete-files", "skip"])
+        self.assertIn("skipped=1 (delete_files=1)", skip_out.getvalue())
+
+        # Dry-run with --update-sort-order must not print sort order or mutate snapshot.
+        snap_before = self.catalog.load_table("db.events").current_snapshot().snapshot_id
+        dry_out = io.StringIO()
+        with redirect_stdout(dry_out):
+            main(["rewrite-table", "db.events", "--plan", str(plan_path), *catalog_args,
+                  "--partitions", "region=us", "--on-delete-files", "apply",
+                  "--dry-run", "--update-sort-order"])
+        self.assertIn("(dry run); candidates=1 skipped=0", dry_out.getvalue())
+        self.assertNotIn("sort order:", dry_out.getvalue())
+        self.assertEqual(self.catalog.load_table("db.events").current_snapshot().snapshot_id, snap_before)
+
+        # Force output to be slightly larger than before to guarantee the non-growth
+        # guard would have blocked if it weren't bypassed for delete compaction.
+        apply_out = io.StringIO()
+        with redirect_stdout(apply_out):
+            main(["rewrite-table", "db.events", "--plan", str(plan_path), *catalog_args,
+                  "--partitions", "region=us", "--on-delete-files", "apply",
+                  "--compression", "snappy"])
+        self.assertIn("partitions: 1; rewritten=1 skipped=0", apply_out.getvalue())
+        reloaded = self.catalog.load_table("db.events")
+        us_after = [t for t in reloaded.scan().plan_files() if t.file.partition[0] == "us"]
+        self.assertEqual(len(us_after), 1)
+        self.assertEqual(len(us_after[0].delete_files), 0)
 
 
 class HudiTests(unittest.TestCase):

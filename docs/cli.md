@@ -133,11 +133,16 @@ wrote with the same keys unless `--force` is passed.
 | `--storage-option KEY=VALUE` | none | delta-rs storage option (repeatable; Delta tables only) |
 | `--update-sort-order` | off | Also update the Iceberg table's default sort order metadata |
 | `--sort-order-only` | off | Update Iceberg sort order metadata only without rewriting files |
-| `--partitions SPEC` | all | Partition filter as `KEY=VALUE[,KEY=VALUE...]` or JSON object/list (repeatable) |
+| `--partitions SPEC` | all | Partition filter as `KEY=VALUE[,KEY=VALUE...]` or JSON object/list (repeatable); Iceberg values are coerced to each partition field's type |
 | `--target-file-size SIZE` | `512MiB` | Approximate output file size |
 | `--sort-backend arrow\|duckdb` | `arrow` | In-memory Arrow or spilling DuckDB sorting |
 | `--workers N` | `1` | Partitions rewritten concurrently; `0` is one per CPU |
 | `--force` | off | Rewrite partitions even if oparq already wrote them with this plan |
+| `--allow-growth` | off | Commit rewritten partitions even when output bytes are not smaller than input bytes |
+| `--dry-run` | off | Preview affected partitions without writing files, committing, or updating sort order |
+| `--progress` | off | Print one line per finished partition to stderr |
+| `--shard INDEX/COUNT` | all | Disjoint canonical partition-key hash split for several machines |
+| `--on-delete-files skip\|apply\|error` | `skip` | Iceberg partitions with active delete files (`apply` compacts position deletes; requires `--iceberg-catalog`) |
 | `--compression CODEC` / `--compression-level N` | plan/table | Override output codec or compression level |
 | `--row-group-size ROWS` | writer default | Rows per output Parquet row group |
 | `--memory-limit SIZE` / `--temp-directory PATH` / `--max-temp-directory-size SIZE` / `--duckdb-threads N` | `6GB` / none / `18GB` / `4` | DuckDB execution controls when `--sort-backend duckdb` |

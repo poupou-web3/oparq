@@ -31,9 +31,9 @@ jobs:
       - name: Install optional DuckDB dependencies
         if: matrix.extra == 'duckdb'
         run: uv sync --locked --extra duckdb
-      - name: Install Delta Lake and Iceberg dependencies
+      - name: Install DuckDB, Delta Lake and Iceberg dependencies
         if: matrix.extra == 'tables'
-        run: uv sync --locked --extra delta --extra iceberg --group tables-test
+        run: uv sync --locked --extra duckdb --extra delta --extra iceberg --group tables-test
       - name: Run tests
         env:
           AWS_EC2_METADATA_DISABLED: "true"

@@ -144,7 +144,8 @@ clean up its newly written files. By default (`on_delete_files="skip"`),
 partitions with active position or equality delete files are skipped
 (`skip_reason="delete_files"`) while clean partitions are rewritten. Pass
 `on_delete_files="apply"` to rewrite partitions with position delete files
-through PyIceberg's delete-applying scan (partitions with equality delete files
+through PyIceberg's delete-applying scan (bypassing the non-growth guard so
+delete compaction always commits; partitions with equality delete files
 are still skipped with `skip_reason="equality_delete_files"`), or
 `on_delete_files="error"` to refuse targeted partitions with active delete
 files. `tables.apply_iceberg_sort_order(table, plan)` updates the sort order
