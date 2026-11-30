@@ -981,7 +981,6 @@ class IcebergTests(unittest.TestCase):
         self.assertTrue(_sorted(before).equals(_sorted(reloaded.scan().to_arrow().cast(before.schema))))
 
     def test_rewrite_iceberg_concurrency_and_guards(self):
-        from oparq import io as oparq_io
         from pyiceberg.table import StaticTable
 
         plan = oparq.fit_dataset(self.table, validation_files=0)
@@ -1845,7 +1844,6 @@ class HudiTests(unittest.TestCase):
 
 
     def _encode_avro_ocf(self, schema: dict, records: list[dict], *, codec: str = "null") -> bytes:
-        import struct
         import zlib
 
         def zigzag(n: int) -> bytes:

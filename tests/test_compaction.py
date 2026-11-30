@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import io
-import json
 import random
 import tempfile
 import unittest
@@ -212,7 +211,7 @@ class PartitionOrderTests(CompactionFixture):
                                       target_bytes=100, max_bytes=50, total_rows=1, group_rows=1)
 
     def test_settings_metadata_and_provenance_are_preserved(self):
-        for partition, paths in self.sources.items():
+        for _partition, paths in self.sources.items():
             for path in paths:
                 _write(self.filesystem, path, pq.read_table(path, filesystem=self.filesystem), level=5)
         result = self.compact()

@@ -95,8 +95,6 @@ def iceberg_bytes(table) -> int:
 
 
 def iceberg_steps(table, spark_table: str | None = None) -> oparq.RewritePlan:
-    from pyiceberg.expressions import AlwaysTrue, And, EqualTo, IsNull
-
     # 1. Learn from the current snapshot. Columns take the table's current
     #    names (renames are followed by field id), identity partition columns
     #    are never chosen, and a codec level set in the table's properties is

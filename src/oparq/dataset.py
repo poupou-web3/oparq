@@ -240,9 +240,9 @@ def rewrite_file(
     if bound is not None:
         bound = replace(bound, total_rows=footer.num_rows)
     blocked = unreorderable_columns(schema) if engine == "arrow" and bound and bound.sort_keys else []
-    if blocked and bound.prefix_keys:
-        raise ValueError(f"cannot sort by the required prefix: Arrow cannot reorder {blocked}")
-    if blocked:
+    if blocked and bound is not None:
+        if bound.prefix_keys:
+            raise ValueError(f"cannot sort by the required prefix: Arrow cannot reorder {blocked}")
         # Rows move as a unit, so the Arrow engine keeps this file's order.
         bound = replace(bound, sort_keys=(), note=f"input order kept: Arrow cannot reorder {blocked}")
     unchanged_settings = _preserves_writer_settings(compression, compression_level,
@@ -402,7 +402,7 @@ def rewrite_dataset(
     memory_budget: int | str | None = None,
     shard: str | tuple[int, int] | None = None,
     checkpoint: bool | str | Path = True,
-    progress: Callable[[WriteResult, int, int], None] | None = None,
+    progress: Callable[[Any, int, int], None] | None = None,
     io_threads: int | None = None,
     prefetch: int | None = None,
     scope: str = "file",
@@ -651,6 +651,8 @@ def _execute(prepared: list[tuple], run: Callable, finished: Callable, *, worker
         tasks = []
         duckdb_estimate = (int(parse_size(options.get("memory_limit", "6GB")) * 1.25)
                            + TASK_OVERHEAD_BYTES)
+        def _make_file_runner(entry: Any) -> Callable[[Callable[[pa.Table], None]], WriteResult]:
+            return lambda observe: run(entry, observe)
         for index, item in enumerate(prepared):
             footer, copies_original = item[6], item[7]
             kind = "copy" if copies_original else engine
@@ -658,13 +660,14 @@ def _execute(prepared: list[tuple], run: Callable, finished: Callable, *, worker
             tasks.append(Task(
                 index=index, kind=kind, rows=footer.num_rows, size=item[5]["size"] or 0,
                 schema_key=tuple((field.name, str(field.type)) for field in schema),
-                run=(lambda observe, item=item: run(item, observe)),
+                run=_make_file_runner(item),
                 fixed_estimate=duckdb_estimate if kind == "duckdb" else None,
             ))
         previous_io = pa.io_thread_count()
         wanted_io = io_threads or (4 * workers if remote else None)
         if wanted_io and wanted_io > previous_io:
             pa.set_io_thread_count(wanted_io)
+        assert budget is not None
         try:
             run_tasks(tasks, workers=workers, budget=budget,
                       on_done=lambda task, result: finished(prepared[task.index][0], result))

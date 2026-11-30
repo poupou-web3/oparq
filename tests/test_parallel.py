@@ -25,7 +25,7 @@ from oparq.execution import (
     in_shard, parse_shard, parse_size, run_tasks, stale_temporaries,
 )
 from oparq.storage import (
-    COMPRESSION_METADATA_KEY, compression_metadata, inventory_parquet, open_input, open_output,
+    COMPRESSION_METADATA_KEY, compression_metadata, inventory_parquet, open_output,
 )
 
 PATHS = tuple(f"day={day}/hour={hour:02d}/part-{part}.parquet"

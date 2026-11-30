@@ -220,6 +220,7 @@ def from_delta(table: Any, *, filesystem: fs.FileSystem | None = None) -> TableS
         if name:
             physical[str(name).strip('"')] = column.name
     resolved: fs.FileSystem | None = None
+    paths: list[str] = []
     if filesystem is None and not _is_local(location) and None not in relative:
         try:
             dataset = table.to_pyarrow_dataset()
@@ -228,7 +229,7 @@ def from_delta(table: Any, *, filesystem: fs.FileSystem | None = None) -> TableS
         if dataset is not None and len(dataset.files) == len(relative):
             # delta-rs storage rooted at the table: paths are relative to it.
             resolved, root = dataset.filesystem, ""
-            paths = [posixpath.normpath(path) for path in relative]
+            paths = [posixpath.normpath(path) for path in relative if path is not None]
     if resolved is None:
         resolved, root = _data_location(location, filesystem)
         paths = [posixpath.join(root, path) if path is not None
@@ -271,7 +272,7 @@ def from_iceberg(
     use_io = filesystem is None and hasattr(io, "fs_by_scheme") and hasattr(io, "parse_location")
 
     def place(uri: str) -> tuple[fs.FileSystem, str]:
-        if not use_io:
+        if not use_io or io is None:
             return _data_location(uri, filesystem, decode=False)
         try:
             scheme, netloc, path = io.parse_location(uri, io.properties)
@@ -514,7 +515,7 @@ def _read_avro_ocf(raw: bytes, path: str) -> list[Any]:
     """Read an Avro Object Container File (null or deflate codec, or via fastavro)."""
 
     try:
-        import fastavro  # type: ignore[import-not-found]
+        import fastavro
     except ImportError:
         fastavro = None
     if fastavro is not None:
@@ -1145,7 +1146,7 @@ def _delta_physical_schema(
             meta[_FIELD_ID] = str(field_id).encode("utf-8")
         arrow_type = arrow_field.type
         delta_type = getattr(delta_field, "type", None)
-        if pa.types.is_struct(arrow_type) and hasattr(delta_type, "fields"):
+        if pa.types.is_struct(arrow_type) and delta_type is not None and hasattr(delta_type, "fields"):
             children = [
                 map_field(d_child, a_child)
                 for d_child, a_child in zip(delta_type.fields, arrow_type)
@@ -1174,7 +1175,7 @@ def _delta_partition_string(value: Any) -> str | None:
         return "true" if value else "false"
     if isinstance(value, datetime.datetime):
         if value.tzinfo is not None:
-            value = value.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+            value = value.astimezone(datetime.UTC).replace(tzinfo=None)
         text = value.strftime("%Y-%m-%d %H:%M:%S")
         return text + (f".{value.microsecond:06d}" if value.microsecond else "")
     if isinstance(value, datetime.date):
@@ -1207,9 +1208,9 @@ class _DeltaStatsAccumulator:
         self.minimum: dict[str, Any] = {}
         self.maximum: dict[str, Any] = {}
         self._omitted: set[str] = set()
-        for field in schema:
-            if not pa.types.is_nested(field.type):
-                self.nulls[field.name] = 0
+        for col_field in schema:
+            if not pa.types.is_nested(col_field.type):
+                self.nulls[col_field.name] = 0
 
     def update(self, batch: pa.RecordBatch | pa.Table) -> None:
         import pyarrow.compute as pc
@@ -1568,6 +1569,8 @@ def _run_partitions(
             if progress is not None:
                 progress(item, index, total)
         return results
+    def _make_part_runner(k: Any) -> Callable[[Callable[[pa.Table], None]], Any]:
+        return lambda observe: process(k, observe)
     tasks: list[Task] = []
     for index, key in enumerate(keys):
         kind, rows, size, schema_key, fixed_estimate = task_info(key)
@@ -1577,7 +1580,7 @@ def _run_partitions(
             rows=rows,
             size=size,
             schema_key=schema_key,
-            run=(lambda observe, key=key: process(key, observe)),
+            run=_make_part_runner(key),
             fixed_estimate=fixed_estimate,
         ))
     completed = 0
@@ -1588,6 +1591,7 @@ def _run_partitions(
         if progress is not None:
             progress(item, completed, total)
 
+    assert budget is not None
     by_index = run_tasks(tasks, workers=workers, budget=budget, on_done=on_done)
     return [by_index[index] for index in range(total)]
 
@@ -2224,7 +2228,13 @@ def _iceberg_replace_producer(
     snapshots = _require("pyiceberg.table.snapshots", "iceberg")
     snapshot_mod = _require("pyiceberg.table.update.snapshot", "iceberg")
 
-    class _ReplaceDataFiles(snapshot_mod._OverwriteFiles):
+    overwrite_base: Any = snapshot_mod._OverwriteFiles
+
+    class _ReplaceDataFiles(overwrite_base):
+        _added_data_files: list[Any]
+        _deleted_data_files: list[Any]
+        _operation: Any
+
         def _build_manifest_evaluator(self, manifest_spec_id: int) -> Callable[[Any], bool]:
             if spec_id is None:
                 return super()._build_manifest_evaluator(manifest_spec_id)
@@ -2692,7 +2702,7 @@ def rewrite_iceberg(
             }
             partition_label = str(partition or "(table)")
             with commit_lock:
-                for attempt in range(max_attempts):
+                for _attempt in range(max_attempts):
                     table.refresh()
                     _validate_iceberg_partition_live(
                         table.metadata,

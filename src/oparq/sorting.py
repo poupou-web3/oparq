@@ -5,6 +5,7 @@ from __future__ import annotations
 from bisect import bisect_left
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from typing import Literal
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -206,7 +207,7 @@ def use_chunked_gather(table: pa.Table, group_rows: int) -> bool:
 def _permutation_view(permutation: pa.Array) -> memoryview:
     """Read sort indices without making Python integers or a NumPy copy."""
 
-    formats = {
+    formats: dict[pa.DataType, Literal["i", "I", "q", "Q"]] = {
         pa.int32(): "i",
         pa.uint32(): "I",
         pa.int64(): "q",

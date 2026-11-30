@@ -82,10 +82,11 @@ without overlap, and a rerun resumes from per-file checkpoint markers;
 `engine="duckdb"` (optional extra) bounds memory per file by spilling.
 Prefix keys must be physical columns; virtual Hive columns are not injected.
 
-## Delta Lake and Iceberg tables
+## Delta Lake, Iceberg, and Hudi tables
 
 A table's metadata, not its directory, lists its live files, so oparq learns
-from the current snapshot and the table's own maintenance applies the plan:
+from the current snapshot and applies the plan through the table's own
+commit protocol or clustering commands:
 
 ```python
 import oparq
@@ -95,13 +96,19 @@ from pyiceberg.catalog import load_catalog
 plan = oparq.fit_dataset("s3://bucket/warehouse/delta_events")   # Delta: sorted rewrite,
 tables.rewrite_delta("s3://bucket/warehouse/delta_events", plan) # committed like OPTIMIZE
 
-table = load_catalog("prod").load_table("db.events")            # Iceberg: Spark procedure
+table = load_catalog("prod").load_table("db.events")            # Iceberg: native replace
 plan = oparq.fit_dataset(table)
-spark.sql(tables.iceberg_rewrite_sql(plan, "prod.db.events"))
+tables.rewrite_iceberg(table, plan)                              # or iceberg_rewrite_sql() for Spark
+
+hudi_plan = oparq.fit_dataset("s3://bucket/warehouse/hudi_events")  # Hudi: clustering SQL/options
+spark.sql(tables.hudi_clustering_sql(hudi_plan))
 ```
 
-File rewrites refuse table directories. See
-[Delta Lake and Iceberg tables](https://github.com/poupou-web3/oparq/blob/main/docs/table-formats.md)
+Both Delta Lake and Iceberg rewrites are also available from the CLI via
+`oparq rewrite-table` (supporting `--sort-backend duckdb`, `--workers`,
+`--memory-budget`, `--dry-run`, `--shard`, and `--on-delete-files`). Plain
+file rewrites refuse table directories. See
+[Delta Lake, Iceberg, and Hudi tables](https://github.com/poupou-web3/oparq/blob/main/docs/table-formats.md)
 and the [full example](https://github.com/poupou-web3/oparq/blob/main/examples/table_maintenance.py).
 
 ## Defaults that protect your data
@@ -155,7 +162,7 @@ Only the inputs whose terms allow republication (`ontime`, `trips`, `lineorder`,
 
 - [Installation and quickstart](https://github.com/poupou-web3/oparq/blob/main/docs/quickstart.md)
 - [S3 and GCS bucket rewrites](https://github.com/poupou-web3/oparq/blob/main/docs/cloud-storage.md)
-- [Delta Lake and Iceberg tables](https://github.com/poupou-web3/oparq/blob/main/docs/table-formats.md)
+- [Delta Lake, Iceberg, and Hudi tables](https://github.com/poupou-web3/oparq/blob/main/docs/table-formats.md)
 - [Compression settings and source provenance](https://github.com/poupou-web3/oparq/blob/main/docs/compression.md)
 - [Sorting algorithms](https://github.com/poupou-web3/oparq/blob/main/docs/algorithms.md)
 - [Python API](https://github.com/poupou-web3/oparq/blob/main/docs/api.md) and

@@ -270,11 +270,9 @@ class _TrialEncoder:
     ) -> None:
         self.sample = sample_table(table, min(trial_sample_rows, table.num_rows))
         self.evaluations = 0
-        self._options = dict(
-            compression=compression,
-            compression_level=compression_level,
-            null_placement=null_placement,
-        )
+        self._compression = compression
+        self._compression_level = compression_level
+        self._null_placement = null_placement
         self._sort_backend = sort_backend
         self._keys: dict[str, pa.ChunkedArray] = {}
         self._sizes: dict[tuple[tuple[str, ...], int | None], int] = {}
@@ -286,7 +284,7 @@ class _TrialEncoder:
                 self.sample,
                 missing,
                 sort_backend=self._sort_backend,
-                null_placement=self._options["null_placement"],
+                null_placement=self._null_placement,
             )
             self._keys.update(zip(missing, ranked.columns))
         return pa.table([self._keys[name] for name in keys], names=list(keys))
@@ -304,17 +302,22 @@ class _TrialEncoder:
                     self.sample,
                     keys[frequency_from:],
                     prefix_keys=keys[:frequency_from],
-                    null_placement=self._options["null_placement"],
+                    null_placement=self._null_placement,
                 )
                 size = _encoded_size(
-                    self.sample, keys, permutation=permutation, **self._options
+                    self.sample, keys, permutation=permutation,
+                    compression=self._compression,
+                    compression_level=self._compression_level,
+                    null_placement=self._null_placement,
                 )
             else:
                 size = _encoded_size(
                     self.sample,
                     keys,
                     keys_table=self._keys_table(keys) if keys else None,
-                    **self._options,
+                    compression=self._compression,
+                    compression_level=self._compression_level,
+                    null_placement=self._null_placement,
                 )
             self._sizes[cache_key] = size
         return self._sizes[cache_key]
@@ -575,16 +578,16 @@ def _all_order(
     prefix_tuple = tuple(prefix)
     baseline = encoder.size(prefix_tuple)
     best: tuple[int, tuple[str, ...], str, list[str]] = (baseline, (), "natural", [])
-    for (selected, value_order), names in proposals.items():
+    for (candidate_keys, value_order), names in proposals.items():
         try:
             size = encoder.size(
-                (*prefix_tuple, *selected),
+                (*prefix_tuple, *candidate_keys),
                 frequency_from=len(prefix_tuple) if value_order == "frequency" else None,
             )
         except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
             continue
         if size < best[0]:
-            best = (size, selected, value_order, names)
+            best = (size, candidate_keys, value_order, names)
 
     best_size, best_selected, value_order, names = best
     improvement = (baseline - best_size) / baseline if baseline else 0.0
